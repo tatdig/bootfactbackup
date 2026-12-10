@@ -1,0 +1,13 @@
+[Unit]
+Description=Scan the newest backup of every machine for malware (ClamAV), read-only
+After=remote-fs.target network-online.target vmbackup-release.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vmbackup-scan nightly
+Nice=10
+IOSchedulingClass=idle
+# Exit 2 means something was found: a result, not a failure of the service.
+SuccessExitStatus=2
+TimeoutStartSec=12h

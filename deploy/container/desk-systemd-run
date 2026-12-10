@@ -1,0 +1,23 @@
+#!/bin/bash
+# systemd-run in the Docker desk's container, which has no systemd: a job in the
+# background under its --unit name, which desk-systemctl's is-active then knows
+# (/run/bootfact-desk/units/NAME.pid). Used by vmbackup-scan start, the menu's
+# "Scan a backup". --property=Nice=N is honoured; other properties have no meaning here.
+unit=""
+nice=0
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --unit=*) unit=${1#--unit=} ;;
+    --property=Nice=*) nice=${1#--property=Nice=} ;;
+    --property=*|--quiet|--no-block|--collect) ;;
+    --*) echo "desk-systemd-run: $1 is not handled here" >&2; exit 1 ;;
+    *) break ;;
+  esac
+  shift
+done
+[[ $# -gt 0 ]] || { echo "desk-systemd-run: nothing to run" >&2; exit 1; }
+unit=${unit:-run-$$}
+mkdir -p /run/bootfact-desk/units /var/log/bootfact-desk
+setsid nice -n "$nice" "$@" >> "/var/log/bootfact-desk/$unit.log" 2>&1 < /dev/null &
+echo $! > "/run/bootfact-desk/units/$unit.pid"
+echo "Running as unit: $unit.service"

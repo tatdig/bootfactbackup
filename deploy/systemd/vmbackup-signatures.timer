@@ -1,0 +1,12 @@
+[Unit]
+Description=ClamAV's signatures for the manager, its desks and agents, every two hours
+
+[Timer]
+# ClamAV publishes new signatures a few times a day; freshclam asks its DNS record
+# first and downloads only what changed. Every machine alarms at 48 hours old.
+OnCalendar=*-*-* 00/2:35
+Persistent=true
+RandomizedDelaySec=900
+
+[Install]
+WantedBy=timers.target

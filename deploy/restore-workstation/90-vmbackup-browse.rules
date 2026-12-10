@@ -1,0 +1,7 @@
+# vmbackup-browse attaches backups as loop and nbd devices. The desktop's
+# automounter (udisks2) must not mount what is on them: measured on ACME-RESTORE
+# 2026-10-06, it mounted a backup's EFI partition under /media/admin, held the
+# device, and close could not detach it. Installed as
+# /etc/udev/rules.d/90-vmbackup-browse.rules.
+KERNEL=="nbd*", ENV{UDISKS_IGNORE}="1"
+KERNEL=="loop*", ENV{UDISKS_IGNORE}="1"

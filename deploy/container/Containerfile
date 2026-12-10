@@ -1,0 +1,75 @@
+# The Bootfact manager as a container (docs/DOCKER.md): what a manager VM runs -
+# the backend and its scheduler, the web interface, the three timers - on the
+# platform the manager is tested on (Rocky 9, Python 3.11, httpd + php-fpm).
+# Built from an unpacked, checked release; the build context is its top folder:
+#
+#   docker build -f deploy/container/Containerfile -t bootfact-manager .
+#
+# deploy/container/install.sh does that, after checking the release's signature.
+ARG BASE=docker.io/rockylinux/rockylinux:9
+FROM ${BASE}
+
+# The OS is the distribution's, with its security fixes: every build pulls the
+# base again (--pull) and takes the packages as they are that day. OS_REFRESH
+# (the day, from install.sh and upgrade.sh) makes a build on a new day redo this
+# layer instead of reusing the saved one - which would keep the old packages.
+ARG OS_REFRESH=unset
+RUN echo "OS packages as of ${OS_REFRESH}" && dnf upgrade -y --refresh \
+    && dnf install -y --setopt=install_weak_deps=False \
+        python3.11 python3.11-pip openssh-clients openssl tar zstd procps-ng \
+        httpd mod_ssl php php-fpm php-cli php-mbstring php-json php-mysqlnd php-ldap php-opcache \
+        nbdkit qemu-img \
+    # ClamAV, EPEL's: freshclam for the signatures the manager hands on
+    # (vmbackup.signatures), clamd for the weekly scan of its own system.
+    && dnf install -y --setopt=install_weak_deps=False epel-release \
+    && dnf install -y --setopt=install_weak_deps=False clamav-update clamav clamd \
+    && dnf clean all && rm -rf /var/cache/dnf
+
+# The whole release: update-agents.sh and the bundle builders run from it.
+COPY . /opt/bootfact
+# pip asks PyPI whether it is the newest pip itself: a call home nobody asked for.
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+# Installed from a copy, so pip's build stays out of the release's own tree.
+# The libraries pinned by hash (deploy/requirements.lock, in the signed release),
+# nothing else from PyPI; then the backend, with the venv's own setuptools.
+RUN cp -a /opt/bootfact/backend /tmp/backend \
+    && python3.11 -m venv /opt/vmbackup-venv \
+    && /opt/vmbackup-venv/bin/pip install --no-cache-dir --require-hashes --no-deps \
+           -r /opt/bootfact/deploy/requirements.lock \
+    && /opt/vmbackup-venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation --no-index /tmp/backend \
+    && /opt/vmbackup-venv/bin/pip check \
+    && rm -rf /tmp/backend \
+    && ln -s /opt/vmbackup-venv/bin/vmbackup /usr/local/sbin/vmbackup \
+    && find /opt/bootfact -name __pycache__ -prune -exec rm -rf {} +
+
+# The weekly scan of the manager's own system (deploy/clamav), with the signatures it
+# fetches; run by supervise.py, its state on the state volume.
+RUN bash /opt/bootfact/deploy/clamav/install-syscan.sh --database /var/lib/clamav \
+        --state /var/lib/vmbackup/syscan --no-timer
+
+# The web interface, as install-web.sh deploys it; the certificate is the volume's.
+RUN install -d -m 0755 /opt/vmbackup && cp -a /opt/bootfact/frontend /opt/vmbackup/frontend \
+    && chown -R root:root /opt/vmbackup/frontend \
+    && find /opt/vmbackup/frontend -type d -exec chmod 0755 {} + \
+    && find /opt/vmbackup/frontend -type f -exec chmod 0644 {} + \
+    && sed -e 's|__SERVER_ALIAS__|*|' \
+           -e 's|/etc/pki/tls/certs/vmbackup-selfsigned.crt|/etc/vmbackup/tls/web.crt|' \
+           -e 's|/etc/pki/tls/private/vmbackup-selfsigned.key|/etc/vmbackup/tls/web.key|' \
+           /opt/bootfact/deploy/httpd/vmbackup.conf > /etc/httpd/conf.d/vmbackup.conf \
+    && rm -f /etc/httpd/conf.d/ssl.conf /etc/httpd/conf.d/welcome.conf \
+    && printf 'Listen 443 https\nSSLPassPhraseDialog exec:/usr/libexec/httpd-ssl-pass-dialog\nSSLSessionCache shmcb:/run/httpd/sslcache(512000)\n' \
+           > /etc/httpd/conf.d/bootfact-ssl.conf \
+    && sed -i 's|^ErrorLog .*|ErrorLog /dev/stderr|; s|^\s*CustomLog .*|CustomLog /dev/stdout combined|' /etc/httpd/conf/httpd.conf \
+    && sed -i 's|ErrorLog  /var/log/httpd/vmbackup-error.log|ErrorLog /dev/stderr|; s|CustomLog /var/log/httpd/vmbackup-access.log combined|CustomLog /dev/stdout combined|' \
+           /etc/httpd/conf.d/vmbackup.conf \
+    && install -d -m 0755 /run/php-fpm \
+    && sed -i 's|^error_log = .*|error_log = /proc/self/fd/2|' /etc/php-fpm.conf
+
+# Where a manager VM keeps these, on the state volume here.
+RUN rm -rf /root/.ssh && ln -s /var/lib/vmbackup/ssh /root/.ssh \
+    && ln -s /etc/vmbackup/monitor /etc/vmbackup-monitor
+
+VOLUME ["/etc/vmbackup", "/var/lib/vmbackup", "/var/log/vmbackup"]
+EXPOSE 443
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/opt/bootfact/deploy/container/manager-start.sh"]

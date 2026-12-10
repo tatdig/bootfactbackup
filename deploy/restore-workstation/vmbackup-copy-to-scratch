@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Copy files out of an open backup into the scratch disk (Thunar: right-click,
+"Copy to scratch").
+
+Only from an open backup (/mnt/browse/<backup>/...), only into
+/srv/scratch/restored/<backup>/, never over something already there (a second
+copy gets " (2)"). Copies get ordinary permissions (folders 0755, files 0644):
+a Windows backup read through ntfs-3g presents everything as 0777. Then the
+file manager opens on the copies.
+"""
+
+import os
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+BROWSE = Path("/mnt/browse")
+SCRATCH = Path("/srv/scratch/restored")
+
+
+def tell(text: str, urgent: bool = False) -> None:
+    subprocess.run(["notify-send", "-u", "critical" if urgent else "normal", "Copy to scratch", text],
+                   check=False)
+
+
+def free_name(target: Path, is_dir: bool) -> Path:
+    """The name itself, or "name (2)" / "stem (2).ext" if that is taken."""
+    if not target.exists():
+        return target
+    for n in range(2, 1000):
+        name = f"{target.name} ({n})" if is_dir else f"{target.stem} ({n}){target.suffix}"
+        if not target.with_name(name).exists():
+            return target.with_name(name)
+    raise RuntimeError(f"too many copies of {target.name} already")
+
+
+def tidy_modes(target: Path) -> None:
+    """Folders 0755, files 0644; the backup's own times are kept by the copy."""
+    if target.is_symlink():
+        return
+    if target.is_dir():
+        for root, dirs, files in os.walk(target):
+            os.chmod(root, 0o755)  # noqa: S103 - restored files for the desk's users to read
+            for name in files:
+                path = os.path.join(root, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o644)
+    else:
+        os.chmod(target, 0o644)
+
+
+def main(paths) -> int:
+    sources = [Path(p).resolve() for p in paths]
+    if not sources:
+        tell("Nothing was selected.")
+        return 1
+    for source in sources:
+        if BROWSE not in source.parents:
+            tell(f"{source} is not inside an open backup ({BROWSE}); nothing copied.", urgent=True)
+            return 1
+    copied, problems, target_dir = 0, [], None
+    for source in sources:
+        backup = source.relative_to(BROWSE).parts[0]
+        target_dir = SCRATCH / backup
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            is_dir = source.is_dir() and not source.is_symlink()
+            target = free_name(target_dir / source.name, is_dir)
+            if is_dir:
+                shutil.copytree(source, target, symlinks=True)
+            else:
+                shutil.copy2(source, target, follow_symlinks=False)
+            tidy_modes(target)
+            copied += 1
+        except (OSError, RuntimeError, shutil.Error) as exc:
+            problems.append(f"{source.name}: {exc}")
+    if problems:
+        tell(f"Copied {copied} of {len(sources)}. Not copied:\n" + "\n".join(problems[:5]), urgent=True)
+    else:
+        tell(f"Copied {copied} item(s) to {target_dir}")
+    if copied and target_dir is not None:
+        subprocess.Popen(["thunar", str(target_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

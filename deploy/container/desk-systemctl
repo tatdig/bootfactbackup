@@ -1,0 +1,77 @@
+#!/bin/bash
+# systemctl in the Docker desk's container, which has no systemd (desk-supervise.py
+# runs its services; decided 2026-11-01: the container gets no added capability).
+# Installed as /usr/local/sbin/systemctl, it answers the desk tools' few calls:
+#
+#   is-active [--quiet] UNIT   a supervised service (sshd, xrdp, xrdp-sesman,
+#                              freshclam) or a job desk-systemd-run started
+#   is-enabled UNIT            the supervised services are, freshclam until the
+#                              manager sends the signatures; nothing else is
+#   disable --now freshclam    stopped once the manager sends the signatures (the
+#                              supervisor then leaves it off)
+#   restart xrdp               xrdp and its session manager, restarted by the
+#                              supervisor (vmbackup-desk-access-setup --rdp-behind-tunnel)
+#   (try-)reload ssh           sshd re-reads its configuration (the tunnel keys' fence)
+#   cat UNIT                   no unit files here: vmbackup-scan then starts a
+#                              clamd of its own for a batch, not the service
+#   daemon-reload, enable, disable, mask, unmask, start, stop: otherwise nothing to do here
+#
+# Anything else is refused by name, so a tool that comes to need more says so.
+R=/run/bootfact-desk
+quiet=0
+args=()
+for a in "$@"; do
+  case $a in
+    -q|--quiet) quiet=1 ;;
+    --now|--no-pager|--no-block|--system) ;;
+    *) args+=("$a") ;;
+  esac
+done
+verb=${args[0]:-}
+unit=${args[1]:-}
+unit=${unit%.service}
+pidfile() {
+  case $1 in
+    ssh|sshd) echo "$R/sshd.pid" ;;
+    xrdp|xrdp-sesman) echo "$R/$1.pid" ;;
+    clamav-freshclam|freshclam) echo "$R/freshclam.pid" ;;
+    *) echo "$R/units/$1.pid" ;;
+  esac
+}
+supervised() { case $1 in ssh|sshd|xrdp|xrdp-sesman|clamav-freshclam|freshclam) return 0 ;; esac; return 1; }
+alive() { [[ -f $1 ]] && kill -0 "$(cat "$1")" 2>/dev/null; }
+# vmbackup-scan writes it at the manager's first delivery of signatures.
+FROM_MANAGER=/var/lib/vmbackup-scan/signatures-from-manager
+freshclam() { case $1 in clamav-freshclam|freshclam) return 0 ;; esac; return 1; }
+
+case $verb in
+  is-active)
+    if alive "$(pidfile "$unit")"; then [[ $quiet -eq 1 ]] || echo active; exit 0; fi
+    [[ $quiet -eq 1 ]] || echo inactive; exit 3 ;;
+  is-enabled)
+    if freshclam "$unit" && [[ -f $FROM_MANAGER ]]; then echo disabled; exit 1; fi
+    if supervised "$unit"; then echo enabled; exit 0; fi
+    echo disabled; exit 1 ;;
+  restart|reload|try-restart|reload-or-restart|try-reload-or-restart)
+    case $unit in
+      xrdp|xrdp-sesman)
+        for name in xrdp-sesman xrdp; do
+          touch "$R/$name.restart"
+          alive "$R/$name.pid" && kill "$(cat "$R/$name.pid")"
+        done
+        # Back within a second or two: the caller checks what xrdp listens on.
+        for _ in 1 2 3 4 5 6 7 8 9 10; do alive "$R/xrdp.pid" && exit 0; sleep 1; done
+        exit 1 ;;
+      ssh|sshd)
+        alive "$R/sshd.pid" && kill -HUP "$(cat "$R/sshd.pid")"; exit $? ;;
+      *) echo "desk-systemctl: $unit is not run here" >&2; exit 5 ;;
+    esac ;;
+  cat) exit 1 ;;
+  disable|stop)
+    if freshclam "$unit" && [[ -f $FROM_MANAGER ]] && alive "$R/freshclam.pid"; then
+      kill "$(cat "$R/freshclam.pid")"
+    fi
+    exit 0 ;;
+  daemon-reload|enable|mask|unmask|start) exit 0 ;;
+  *) echo "desk-systemctl: '$verb' is not something the desk container does (no systemd here)" >&2; exit 1 ;;
+esac

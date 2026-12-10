@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Who may reach this restore desk's desktop: the operators' tunnel keys.
+
+An operator reaches the desktop through an SSH tunnel, not by RDP from the
+network: their key logs in as `tunnel`, an account with no shell whose only
+permission is a forward to this desk's own RDP port (127.0.0.1:3389). The keys
+are issued, rotated and revoked by an administrator on the manager, which sends
+this desk its complete list; nothing here adds a key on its own.
+
+    vmbackup-desk-access exchange     the manager's one command (as root, forced):
+                                      the key list in on stdin, the state out
+    vmbackup-desk-access list         the keys and when each was last used
+
+The list replaces the file as a whole, so a revoked key cannot survive. An empty
+stdin changes nothing (a status read). With the list comes this desk's offsite
+settings (the bucket and its own sites, no key), written to
+/etc/vmbackup/offsite-desk.json for vmbackup-offsite, or that file removed when
+they are null; a manager that sends none leaves the file as it is. Only ed25519 keys are taken, each written
+with `restrict,port-forwarding,permitopen=...` in front: even a key that reached
+the file some other way could do nothing but open the tunnel.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+KEYS = Path("/etc/vmbackup-desk/tunnel_keys")
+TUNNEL_USER = "tunnel"
+TARGET = "127.0.0.1:3389"
+OPTIONS = f'restrict,port-forwarding,permitopen="{TARGET}"'
+MAX_KEYS = 200
+MAX_INPUT = 1024 * 1024
+OFFSITE = Path("/etc/vmbackup/offsite-desk.json")
+#: A bucket name as S3 allows one, and a site name as the manager's config does.
+BUCKET = re.compile(r"\A[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\Z")
+SITE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\Z")
+ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+#: How far back "last used" looks: the journal is capped at 1 GB, so this is a ceiling.
+LAST_USED_SINCE = "-90d"
+
+
+def key_blob(public_key: str) -> bytes:
+    """The decoded key of an `ssh-ed25519 AAAA...` line, or ValueError."""
+    parts = public_key.strip().split()
+    if len(parts) < 2 or parts[0] != "ssh-ed25519":
+        raise ValueError("only ssh-ed25519 keys are accepted")
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except ValueError as exc:
+        raise ValueError("the key is not valid base64") from exc
+    # string "ssh-ed25519", string key(32 bytes) - nothing else.
+    try:
+        (n,) = struct.unpack(">I", blob[:4])
+        kind = blob[4:4 + n]
+        (m,) = struct.unpack(">I", blob[4 + n:8 + n])
+        key = blob[8 + n:8 + n + m]
+    except struct.error as exc:
+        raise ValueError("the key is truncated") from exc
+    if kind != b"ssh-ed25519" or len(key) != 32 or len(blob) != 8 + n + m:
+        raise ValueError("the key is not a well-formed ed25519 key")
+    return blob
+
+
+def fingerprint(blob: bytes) -> str:
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def parse(text: str) -> List[Dict[str, str]]:
+    """The manager's list, strictly checked: {"keys": [{"id", "public_key"}]}."""
+    try:
+        document = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"not JSON: {exc}") from exc
+    if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
+        raise ValueError('expected {"keys": [...]}')
+    if len(document["keys"]) > MAX_KEYS:
+        raise ValueError(f"more than {MAX_KEYS} keys")
+    keys, seen_ids, seen_blobs = [], set(), set()
+    for entry in document["keys"]:
+        if not isinstance(entry, dict):
+            raise ValueError("each key is an object")
+        key_id = str(entry.get("id") or "")
+        if not ID.match(key_id):
+            raise ValueError(f"bad key id {key_id[:70]!r}")
+        blob = key_blob(str(entry.get("public_key") or ""))
+        if key_id in seen_ids or blob in seen_blobs:
+            raise ValueError(f"key {key_id} is listed twice")
+        seen_ids.add(key_id)
+        seen_blobs.add(blob)
+        keys.append({"id": key_id, "key": base64.b64encode(blob).decode(), "fingerprint": fingerprint(blob)})
+    return keys
+
+
+def offsite_settings(text: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """``(sent, settings)``: whether the manager sent offsite settings, and them
+    strictly checked (``None``: this desk has no offsite copies)."""
+    document = json.loads(text)
+    if "offsite" not in document:
+        return False, None
+    value = document["offsite"]
+    if value is None:
+        return True, None
+    if not isinstance(value, dict):
+        raise ValueError("offsite is an object or null")
+    endpoint, bucket, sites = value.get("endpoint"), value.get("bucket"), value.get("sites")
+    if not isinstance(endpoint, str) or not re.match(r"\Ahttps://[A-Za-z0-9.-]+(:\d+)?/?\Z", endpoint):
+        raise ValueError(f"bad offsite endpoint {str(endpoint)[:70]!r}")
+    if not isinstance(bucket, str) or not BUCKET.match(bucket):
+        raise ValueError(f"bad offsite bucket {str(bucket)[:70]!r}")
+    if not isinstance(sites, list) or not sites or not all(isinstance(s, str) and SITE.match(s) for s in sites):
+        raise ValueError("offsite sites are a list of site names")
+    return True, {"endpoint": endpoint, "bucket": bucket, "sites": sites}
+
+
+def write_offsite(settings: Optional[Dict[str, Any]], path: Optional[Path] = None) -> None:
+    """The settings as vmbackup-offsite reads them, atomically; ``None`` removes the file."""
+    path = path or OFFSITE
+    if settings is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".offsite-desk.")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(settings, handle, indent=1)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def offsite_sites(path: Optional[Path] = None) -> Optional[List[str]]:
+    try:
+        return list(json.loads((path or OFFSITE).read_text()).get("sites") or [])
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def render(keys: List[Dict[str, str]]) -> str:
+    head = ("# Written by vmbackup-desk-access from the manager's list; edits here are\n"
+            "# replaced at its next exchange. Each key opens the desktop tunnel and nothing else.\n")
+    return head + "".join(f"{OPTIONS} ssh-ed25519 {k['key']} bootfact:{k['id']}\n" for k in keys)
+
+
+def installed(path: Optional[Path] = None) -> List[Dict[str, str]]:
+    """The keys in the file now, as written by render()."""
+    path = path or KEYS
+    keys = []
+    if not path.is_file():
+        return keys
+    for line in path.read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[1] == "ssh-ed25519" and parts[3].startswith("bootfact:"):
+            blob = base64.b64decode(parts[2])
+            keys.append({"id": parts[3][len("bootfact:"):], "key": parts[2], "fingerprint": fingerprint(blob)})
+    return keys
+
+
+def write(keys: List[Dict[str, str]], path: Optional[Path] = None) -> None:
+    """Atomically, root-owned and 0644: sshd reads it for `tunnel` and refuses a file others can write."""
+    path = path or KEYS
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".tunnel_keys.")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(render(keys))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+ACCEPTED = re.compile(rf"Accepted publickey for {TUNNEL_USER} from \S+ port \d+ \S+: ED25519 (SHA256:\S+)")
+
+
+def last_used(journal_lines: List[str]) -> Dict[str, int]:
+    """Fingerprint -> the newest sshd login with it (epoch seconds), from `journalctl -o json`."""
+    newest: Dict[str, int] = {}
+    for line in journal_lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        match = ACCEPTED.search(str(entry.get("MESSAGE") or ""))
+        if match:
+            when = int(entry.get("__REALTIME_TIMESTAMP", "0")) // 1_000_000
+            newest[match.group(1)] = max(when, newest.get(match.group(1), 0))
+    return newest
+
+
+#: The Docker desk has no journal: its supervisor keeps sshd's lines here, each
+#: after an ISO time (desk-supervise.py).
+SSHD_LOG = Path("/var/log/bootfact-desk/sshd.log")
+
+
+def journal() -> List[str]:
+    if SSHD_LOG.exists():
+        # Read as the journal would answer: one JSON entry per accepted tunnel login.
+        entries = []
+        for line in SSHD_LOG.read_text(errors="replace").splitlines():
+            stamp, _, message = line.partition(" ")
+            if f"Accepted publickey for {TUNNEL_USER} " not in message:
+                continue
+            try:
+                when = datetime.fromisoformat(stamp)
+            except ValueError:
+                continue
+            entries.append(json.dumps({"MESSAGE": message, "__REALTIME_TIMESTAMP": str(int(when.timestamp() * 1_000_000))}))
+        return entries
+    try:
+        out = subprocess.run(["journalctl", "SYSLOG_IDENTIFIER=sshd", "+", "SYSLOG_IDENTIFIER=sshd-session",
+                              "--since", LAST_USED_SINCE, "--grep", f"Accepted publickey for {TUNNEL_USER} ",
+                              "-o", "json", "--no-pager"],
+                             capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return out.stdout.splitlines()
+
+
+HOST_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
+
+
+def host_key(path: Optional[Path] = None) -> str:
+    """This desk's own ed25519 host key, `ssh-ed25519 AAAA...`: what an operator's
+    launcher pins, so a tunnel never opens to anything else at this address."""
+    try:
+        parts = (path or HOST_KEY).read_text().split()
+    except OSError:
+        return ""
+    return f"{parts[0]} {parts[1]}" if len(parts) >= 2 and parts[0] == "ssh-ed25519" else ""
+
+
+#: Where operators' launchers reach this desk, when the manager knows it by another
+#: address (a KVM desk: the private network for the manager, the LAN for people).
+#: An address, or "auto": the source address of this desk's default route, read at
+#: every exchange so a new DHCP lease is followed. No file: nothing is said.
+OPERATOR_ADDRESS = Path("/etc/vmbackup-desk/operator-address")
+
+
+def operator_address(path: Optional[Path] = None) -> str:
+    try:
+        wanted = (path or OPERATOR_ADDRESS).read_text().strip()
+    except OSError:
+        return ""
+    if wanted != "auto":
+        return wanted if re.fullmatch(r"[0-9.]{7,15}", wanted) else ""
+    try:
+        out = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    found = re.search(r"\bsrc ([0-9.]{7,15})\b", out.stdout)
+    return found.group(1) if found else ""
+
+
+def state(keys: List[Dict[str, str]], applied: bool) -> Dict[str, Any]:
+    used = last_used(journal())
+    return {"applied": applied, "target": TARGET, "host_key": host_key(), "operator_address": operator_address(),
+            "offsite_sites": offsite_sites(),
+            "keys": [{"id": k["id"], "fingerprint": k["fingerprint"],
+                      "last_used_utc": (datetime.fromtimestamp(used[k["fingerprint"]], timezone.utc)
+                                        .strftime("%Y-%m-%dT%H:%M:%SZ") if k["fingerprint"] in used else "")}
+                     for k in keys]}
+
+
+def cmd_exchange(_args) -> int:
+    text = sys.stdin.read(MAX_INPUT + 1)
+    if len(text) > MAX_INPUT:
+        print("vmbackup-desk-access: refused the key list: too large", file=sys.stderr)
+        return 2
+    applied = False
+    if text.strip():
+        try:
+            keys = parse(text)
+            sent, settings = offsite_settings(text)
+        except ValueError as exc:
+            print(f"vmbackup-desk-access: refused the key list: {exc}", file=sys.stderr)
+            return 2
+        write(keys)
+        if sent:
+            write_offsite(settings)
+        applied = True
+    print(json.dumps(state(installed(), applied)))
+    return 0
+
+
+def cmd_list(_args) -> int:
+    current = state(installed(), False)
+    if not current["keys"]:
+        print("No tunnel keys: nobody can reach this desk's desktop through the tunnel.")
+    for k in current["keys"]:
+        print(f"{k['id']:<24} {k['fingerprint']}  last used {k['last_used_utc'] or 'never (90 days)'}")
+    return 0
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("vmbackup-desk-access: run as root", file=sys.stderr)
+        return 1
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("exchange", help="the manager's command: key list in, state out").set_defaults(func=cmd_exchange)
+    sub.add_parser("list", help="the keys and when each was last used").set_defaults(func=cmd_list)
+    # A forced command arrives without arguments of its own; SSH_ORIGINAL_COMMAND is ignored on purpose.
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

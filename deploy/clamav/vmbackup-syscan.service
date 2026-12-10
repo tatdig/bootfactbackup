@@ -1,0 +1,21 @@
+[Unit]
+Description=Bootfact: the weekly malware scan of this machine's own system (ClamAV)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# vmbackup-syscan: the machine's local filesystems, not its backups; once a week
+# (--if-due), not while it is busy with a backup, a restore or a boot check, nor
+# when (an agent) its next backup would start before the scan ends.
+ExecStart=/usr/local/sbin/vmbackup-syscan scan --if-due
+# 1 = no verdict (no signatures yet, or clamscan killed); 2 = infected. Both are
+# reported to the manager, which alarms on them: neither fails the unit.
+SuccessExitStatus=1 2
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+# Its clamd (or clamscan) holds about 1 GB of signatures (2026-11-02): a squeeze
+# ends the scan, not the machine's own services.
+MemoryMax=1536M
+OOMScoreAdjust=900
+TimeoutStartSec=12h

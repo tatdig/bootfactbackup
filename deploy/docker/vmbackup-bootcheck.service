@@ -1,0 +1,42 @@
+[Unit]
+Description=vmbackup docker agent: restore-check each project's newest backup (restored apart, health checks asked, removed)
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target remote-fs.target docker.service
+Wants=network-online.target
+# The repository's mount, from site.yaml, as the jobs unit: a check that
+# cannot read the repository is refused by the check itself.
+Wants=vmbackup-repository-mount.service
+After=vmbackup-repository-mount.service
+
+[Service]
+Type=oneshot
+# Root, as the jobs unit: a restore check drives the Docker socket and unpacks
+# volumes with their modes as captured.
+User=root
+Group=root
+Environment=PYTHONUNBUFFERED=1
+# --all --if-needed: only a project whose newest backup has no verdict yet is
+# checked, and one with no health check is left alone (vmbackup.agentcheck_docker),
+# so a tick with nothing new costs a scan of the repository and nothing else.
+# --wait-lock: not while the intake writes the report.
+ExecStart=/opt/vmbackup/venv/bin/python /usr/local/bin/vmbackup-site-bootcheck.py \
+    --all --if-needed --wait-lock 600
+# 0 = nothing to check or every check passed; 1 = a project did not come up (the
+# verdict reaches the manager in the report); 3 = a check could not run (no verdict).
+SuccessExitStatus=0 2
+TimeoutStartSec=5400
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+# No RestrictSUIDSGID, as the jobs unit: a restore check unpacks setgid volume
+# roots (docker-gitlab's, 2026-10-28).
+ReadWritePaths=/var/lib/vmbackup /var/log/vmbackup
+
+[Install]
+WantedBy=multi-user.target

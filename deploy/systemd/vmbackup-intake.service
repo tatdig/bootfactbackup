@@ -1,0 +1,32 @@
+[Unit]
+Description=vmbackup site intake (capture pushed disks into the local repository)
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target remote-fs.target
+Wants=network-online.target
+# The repository's mount, from site.yaml: never a path written here.
+Requires=vmbackup-repository-mount.service
+After=vmbackup-repository-mount.service
+
+[Service]
+Type=oneshot
+
+# The intake reads a disk image another machine placed here and writes the
+# repository, so it needs root for the same reasons the appliance's own engine
+# does: mounting is not involved, but the repository is root-owned and the
+# capture must not be interruptible by an unprivileged writer.
+User=root
+Group=root
+
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/vmbackup/venv/bin/python /usr/local/bin/vmbackup-site-intake.py --incoming /home/push/incoming --root /mnt/msshare/vmbackup --keep 2 --site-name ACME-DESK --report-file /var/lib/vmbackup/report.json
+
+# One bad file must not lose the others; the script already continues past a
+# failed capture, so a non-zero exit here means "some file failed".
+SuccessExitStatus=0
+TimeoutStartSec=7200
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/mnt/msshare /home/push/incoming /var/log/vmbackup /var/lib/vmbackup

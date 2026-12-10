@@ -1,0 +1,56 @@
+[Unit]
+Description=vmbackup Hyper-V site boot check (restore the newest image and boot it)
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target remote-fs.target
+Wants=network-online.target
+# The repository's mount, from site.yaml: never a path written here.
+Requires=vmbackup-repository-mount.service
+After=vmbackup-repository-mount.service
+
+[Service]
+Type=oneshot
+
+# Restoring an image, converting it and driving Hyper-V over WinRM all need
+# root on this runner, and the repository it writes bootcheck.json into is
+# root-owned.
+User=root
+Group=root
+
+Environment=PYTHONUNBUFFERED=1
+
+# --all --if-needed is what makes this safe on a timer: only images that have not
+# been proved are converted, and a verdict on the same digest counts, so an
+# unchanged VM (every capture is a full, hard-linked when the content matches)
+# costs this unit a scan and nothing else.
+#
+# --wait-lock: both this and the intake run `qemu-img convert`, which peaked at
+# 3 GB on this 4 GB runner, so they must not overlap. This waits up to ten
+# minutes for the intake to finish; a tick that still finds it busy stands down
+# and the next tick tries again.
+ExecStart=/opt/vmbackup/venv/bin/python /usr/local/bin/vmbackup-site-bootcheck.py \
+    --all --if-needed --wait-lock 600
+
+# 0 = nothing left to check, or every check passed. 1 = an image was checked and
+# did not boot: a real failure, and the verdict travels to the appliance in the
+# report. 2 = inconclusive ("the host saw an OS boot but nothing inside could be
+# asked"), which is not a failure and must not paint this unit red. 3 = the check
+# could not run (no room on the host, no image): no verdict, the unit fails so it is seen.
+SuccessExitStatus=0 2
+TimeoutStartSec=5400
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# Read-only, not hidden: the host credentials are read from /root/.hvcreds.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# The stage the host pulls from, the repository the verdict is written beside,
+# and the intake lock that lives on the share.
+ReadWritePaths=/home/push/bootcheck /mnt/msshare
+
+[Install]
+WantedBy=multi-user.target

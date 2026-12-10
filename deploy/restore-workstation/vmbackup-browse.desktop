@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bootfact Backup Tool
+Comment=Open backups read-only: browse files, prepare computer recovery, scan for malware
+Exec=xfce4-terminal --title="Bootfact Backup Tool" --geometry=100x30 -x vmbackup-browse-menu
+Icon=/usr/share/icons/hicolor/scalable/apps/bootfact-backup.svg
+Terminal=false
+Categories=System;Utility;

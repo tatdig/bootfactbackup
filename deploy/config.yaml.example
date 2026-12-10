@@ -1,0 +1,393 @@
+# vmbackup configuration
+#
+# Install to /etc/vmbackup/config.yaml, owned root:root, mode 0640.
+# Password/token files referenced below must be root-owned and mode 0600.
+
+api:
+  # Loopback only. The PHP frontend is the sole intended client.
+  host: "127.0.0.1"
+  port: 8088
+  # Shared token required in the X-API-Token header. Generate with:
+  #   openssl rand -hex 32 > /etc/vmbackup/api.token
+  token_file: "/etc/vmbackup/api.token"
+  # SQLite job history.
+  database: "/var/lib/vmbackup/vmbackup.db"
+  # Directory holding per-job log files.
+  log_dir: "/var/log/vmbackup"
+
+# The vSphere endpoint. Point this at a vCenter server where one is available:
+# it sees the whole inventory, and VMs on every host it manages become
+# backable. A standalone ESXi host also works and is detected automatically.
+#
+# The section was called "esxi" before vCenter was supported; that name still
+# works as a legacy alias, but only one of the two may be present.
+vsphere:
+  # vCenter example: "vcenter.example.internal"
+  # Standalone host: "10.20.30.253"
+  host: "10.20.30.253"
+  port: 443
+  # vCenter needs an SSO account, e.g. "administrator@vsphere.local" or
+  # "administrator@your.domain". A standalone host normally uses "root".
+  user: "root"
+  password_file: "/etc/vmbackup/esxi-root.pass"
+  # SHA-1 thumbprint of the certificate the endpoint presents. For a vCenter
+  # this is the *vCenter's* certificate, not an individual host's. Get it with:
+  #   vmbackup thumbprint <host>
+  thumbprint: "28:F1:5F:C0:05:63:B8:B0:8D:2A:CC:FD:C1:F8:23:EE:AF:C7:80:51"
+  # Present for parity with the original script; the connection uses the
+  # verified thumbprint rather than a CA chain.
+  verify_ssl: false
+  # auto    = accept either a vCenter or a standalone host (default)
+  # vcenter = require a vCenter; fail if the endpoint is a bare host
+  # esxi    = require a standalone host; fail if the endpoint is a vCenter
+  #
+  # Asserting the type is a safety net: pointing at one host while believing you
+  # are on vCenter would silently expose only that host's VMs.
+  kind: "auto"
+  # Optional. VM names are unique only within a datacenter on vCenter, so set
+  # this when the same name exists more than once. Leave empty to search the
+  # whole inventory; duplicate names are then reported instead of guessed.
+  datacenter: ""
+
+storage:
+  # In-flight images, and the workspace a restore is assembled in. Keep it on
+  # fast local disk: while no storage target is chosen the engine finishes each
+  # backup with a move from here into the repository, and only a move within one
+  # filesystem is a rename. With a target chosen this value is not used — the
+  # appliance stages into `<mount_point>/staging`, beside the repository on the
+  # share, so that same move stays a rename instead of a second copy.
+  staging: "/backup-local/staging"
+  # Completed backups: <repository>/<vm>/<timestamp>/<disk>.raw + manifest.json
+  # This is the fallback. A storage target chosen on the Storage page (or with
+  # `vmbackup storage`) replaces it at runtime, and the choice is kept in the
+  # history database so it survives a restart.
+  repository: "/backup-local/repository"
+  # Where the appliance mounts the storage targets it manages itself: the
+  # vCenter-datastore and NFS modes. One root, so the mounts it owns can be
+  # listed and taken down again. It refuses to mount or unmount anything outside
+  # it.
+  mount_root: "/mnt/vmbackup"
+  # Extra NFS mount options, appended to the appliance's own `rw,nolock`.
+  # `nolock` because this host runs no rpc.statd, and nothing here needs NFS
+  # locking: the history database is local and the repository has one writer.
+  nfs_options: ""
+
+backup:
+  # Hash each image after conversion and record it in the manifest.
+  verify: true
+  # Sparse-hole granularity passed to qemu-img convert -S.
+  sparse_size: "4k"
+  # all  = every virtual disk on the VM
+  # first = only the first disk (legacy behaviour)
+  disk_mode: "all"
+  # Extra seconds to wait for a cooperative cancel before SIGKILL.
+  cancel_grace_seconds: 10
+  # Delete staging files from failed/cancelled jobs. Successful images are moved
+  # to the repository regardless of this setting.
+  cleanup_failed_staging: true
+  # How many backup chains are kept per VM. 0 keeps every backup; N>0 keeps the
+  # newest N and deletes older ones from the repository after a successful run.
+  # A chain is a full plus the incrementals derived from it; a run directory is
+  # only removed once every disk in it has been superseded, so pruning never
+  # orphans a delta.
+  #
+  # The shipped default is 2, which bounds a repository that would otherwise
+  # grow forever. It is not immediate: nothing is deleted until a VM has more
+  # than two chains, which happens when it starts a third -- usually on its next
+  # scheduled full. Set it to 0 for an appliance that must keep every backup it
+  # ever takes. A config file *without* this key keeps everything, so writing
+  # the key is how an existing install opts in.
+  retention_keep_last: 2
+  # Whether this manager backs VMs up itself. Off (the default) since every VM
+  # is captured by an agent: the scheduler skips a schedule with no agent, and
+  # the API and the CLI refuse a local backup. Set true only deliberately, e.g.
+  # while no agent can capture a VM. Restores and boot checks of what the
+  # manager still holds are not affected.
+  local_backups: false
+  # Safety floor for free space on the staging filesystem, in bytes. The engine
+  # refuses to start below it and aborts a running conversion that would cross
+  # it. Default 5 GiB. Set to 0 to disable -- only do that if staging is on a
+  # dedicated volume nothing else needs, because filling the volume that holds
+  # staging can take the whole host down.
+  min_free_bytes: 5368709120
+
+nbd:
+  # userspace = hand the NBD URI to qemu-img directly (no kernel NBD module,
+  #             no /dev/nbdN device nodes). Recommended.
+  # kernel    = legacy path: qemu-nbd --connect <device>, then read the device.
+  mode: "userspace"
+  port: 10809
+  # Only used when mode is "kernel".
+  device: "/dev/nbd0"
+  # Seconds to wait for nbdkit to start listening.
+  startup_timeout: 20
+  # No VDDK: the manager backs up and restores nothing itself (TODO P27), and
+  # VMware disks are read by hot-add on the agents (TODO P25). `vddk_libdir`,
+  # `vddk_transports` and `reader`/`writer: vddk` remain only for a machine
+  # whose operator installed VDDK; the doctor warns if it is found here.
+  # Pass --verbose to nbdkit. Only for debugging.
+  verbose: false
+
+scheduler:
+  # Automatic execution of the per-VM schedules defined in the web UI.
+  enabled: true
+  # How often the scheduler looks for due work.
+  poll_seconds: 30
+  # How late a run missed while the daemon was down may still fire. Bounded on
+  # purpose: firing a week-old backup at an arbitrary moment is worse than
+  # skipping it, and the next day's slot runs normally.
+  grace_seconds: 21600
+
+scrub:
+  # Scheduled integrity verification: re-read every stored image and compare it
+  # with the digest recorded when it was written, so that "are my backups still
+  # good?" is answered on a timer instead of relying on somebody remembering to
+  # run `vmbackup verify`. Read-only, but it does re-read the repository, so on a
+  # large installation consider a `limit` or a less frequent sweep.
+  #
+  # Deployments upgrading from an earlier version will not have this section;
+  # it is optional and defaults to off.
+  enabled: true
+  # When the sweep starts. It is not a backup, so a time that does not compete
+  # with the backup window is the right choice.
+  time_of_day: "03:00"
+  # Which days. A single day is the cheapest honest default: every image is
+  # re-read weekly. Use all seven for a sanitised-storage requirement, or a
+  # weekday list to spread the load.
+  days: "sun"
+  # IANA timezone for time_of_day; empty means the server's local time.
+  timezone: ""
+  # Verify only the newest N images. 0 means every stored image, which is the
+  # stronger claim but gets slower as the repository grows.
+  limit: 0
+  # How late a missed sweep may still run. 0 means "no bound: run it as soon as
+  # the appliance is back", which is the default because a late scrub only reads
+  # and skipping it silently costs a week of assurance. Unlike a backup, which
+  # is bounded so a week-old run cannot surprise an operator at 11am.
+  grace_seconds: 0
+  # How often the appliance checks whether a sweep is due.
+  poll_seconds: 300
+
+# The appliance's own catalogue. The images survive a dead appliance; without
+# this nothing knows what they are — no schedules, no history, no audit trail.
+# Off in this example, on in production here.
+appliance_backup:
+  enabled: false
+  # Bundles to retain per appliance. At ~200 KB each, the reason to raise it is
+  # history depth rather than space: a month of dailies is a few megabytes.
+  keep: 2
+  # The bundle holds the vCenter password, the database password and the API
+  # token, because a configuration backup nobody can use is useless. That makes
+  # the destination a credential archive — deliberate, and worth protecting.
+  include_secrets: true
+  time_of_day: "03:30"
+  days: "mon,tue,wed,thu,fri,sat,sun"
+  # Empty means the appliance's own timezone, the same convention `scrub` uses.
+  timezone: ""
+  # A missed slot still runs when the appliance comes back: the bundle is small
+  # and read-mostly, so catching up is harmless.
+  grace_seconds: 0
+  poll_seconds: 300
+  mariadb:
+    enabled: true
+    password_file: "/etc/vmbackup/web-db.pass"
+    # The accounts and the audit trail live here. `sessions` is excluded: it is
+    # ephemeral, and shipping live session tokens in a backup is a liability with
+    # no upside.
+    exclude_tables: ["sessions"]
+
+# Boot verification. Integrity verification proves the bytes are the bytes;
+# it cannot say the machine comes up. A check restores the newest chain into a
+# throwaway VM, powers it on with its network adapters disconnected, and waits
+# for VMware Tools to report from inside the guest.
+#
+# There is deliberately no schedule: a check costs a full copy of the chain on
+# the scratch datastore, so it is run when somebody wants the answer, not daily.
+# Leaving `datastore` empty disables the feature, and the API and the Boot
+# checks page refuse to start one rather than guessing at a destination.
+bootcheck:
+  # A datastore with room for a full copy of the largest VM being checked, and
+  # never the one that VM runs from: the copy is written while the original is
+  # still in use, and the throwaway must not compete with it for space.
+  datastore: ""
+  # Where the throwaway is registered, so it cannot be mistaken for a real
+  # machine in the inventory. Kept out of any production folder on purpose.
+  folder: "vmbackup-bootcheck"
+  # How long to wait for the guest to answer. A guest that never answers is
+  # reported as inconclusive — not as a pass — so a short wait costs a verdict,
+  # not a wrong one. 600s covers a slow domain controller boot.
+  timeout_seconds: 600
+  # Keep the throwaway VM when the check does not pass, so the console and the
+  # .vmx can be looked at. A passing check is always destroyed: its disks are
+  # tens of gigabytes and it has already proved what it needed to.
+  keep_on_failure: true
+
+notify:
+  # Tell somebody when something breaks. Off by default: an appliance that has
+  # been upgraded must not start trying to send mail because a section it never
+  # had now exists.
+  #
+  # The failure this guards against is not "a message was not sent" but "the
+  # appliance believes it is alerting somebody and is not", so every
+  # misconfiguration below is rejected at startup rather than at 03:00 when a
+  # backup has already failed. See docs/NOTIFICATIONS.md.
+  enabled: false
+  # How often the outbox is flushed and the digest is checked.
+  poll_seconds: 60
+  # Announce job failures. There is no other notification of any kind today, so
+  # leaving this on is the whole point of the section.
+  on_failure: true
+  # Announce cancellations. Off, because a cancel is nearly always the operator
+  # who clicked cancel; turn it on if your schedules are cancelled by something
+  # other than a person.
+  on_cancel: false
+  # Announce an integrity sweep that found bad images, or that could not finish.
+  on_scrub_problems: true
+  # Snapshots on any VM older than this many days, whoever took them: listed in
+  # the daily digest and on /monitor (old_snapshots), from an hourly inventory
+  # walk. 0 switches the walk off. Content Library template bases are expected
+  # to be there and are never listed.
+  old_snapshot_days: 7
+  old_snapshot_ignore: ["vm-template-snapshot"]
+  # Also send one notification per old snapshot, once.
+  on_old_snapshots: true
+  # A site's repository (the filesystem its agent writes backups to) is a site
+  # problem, alerted once a day while it lasts, when it is fuller than this
+  # share or has less than this many GiB free. 0 switches either check off.
+  site_repository_used_max_percent: 90
+  site_repository_free_min_gib: 20
+  # Delivery attempts before a notification is left in 'failed' and reported on
+  # /monitor (and by the Zabbix trigger).
+  max_attempts: 5
+  # First retry delay; doubles each attempt, capped at one hour.
+  retry_seconds: 60
+
+  smtp:
+    enabled: false
+    host: "smtp.example.internal"
+    # 587 with STARTTLS, or 465 with implicit_tls: true.
+    port: 587
+    # Leave user empty for a relay that accepts mail from this host.
+    user: ""
+    # Password, root-owned mode 0600. Never put it in this file.
+    password_file: "/etc/vmbackup/smtp.pass"
+    # The envelope sender. Most relays reject a message with no From.
+    from: "vmbackup@example.internal"
+    # Private addresses: the full text (machine names, errors, paths).
+    to:
+      - "ops@example.internal"
+    # Public addresses: a short message - the kind of problem and the site, "look
+    # at site X" - never a machine, host, path or error. The Settings page can
+    # replace both lists, one tick per address.
+    to_short: []
+    starttls: true
+    implicit_tls: false
+    # Verify the relay's certificate. Turning this off is a real weakening, and
+    # the usual reason is an internal relay with a self-signed certificate.
+    verify_ssl: true
+    timeout_seconds: 30
+
+  webhook:
+    enabled: false
+    # The URL is a secret when it carries a hook token. Prefer url_file, which
+    # is read at send time and keeps the token out of this file entirely.
+    url: ""
+    url_file: ""
+    # Extra headers, e.g. Authorization. Anything that must not be in this file
+    # belongs in the URL, fetched via url_file.
+    headers: {}
+    verify_ssl: true
+    timeout_seconds: 15
+
+  digest:
+    # A daily "what is the state of protection?" message.
+    enabled: false
+    time_of_day: "07:00"
+    days: "mon,tue,wed,thu,fri,sat,sun"
+    timezone: ""
+    # Off means the digest is sent every day, so that its *absence* is also an
+    # alarm. Silence from a backup appliance should never be ambiguous. Set to
+    # true if you would rather only hear about problems — but then nothing tells
+    # you the appliance is still alive.
+    only_when_problems: false
+  proof:
+    # The weekly proof report: per machine, its last backup, whether it was
+    # started in a test, its malware scan and its last backup proved good - in
+    # plain words, for a manager or a client. E-mail only. Preview it with
+    # `vmbackup notify --print-proof`; send one now with `--send-proof`.
+    enabled: false
+    days: "mon"
+    time_of_day: "08:00"
+    timezone: ""
+    # Its own readers; empty sends it to notify.smtp.to.
+    to: []
+
+vms:
+  # Optional labels/overrides. The live VM list always comes from vSphere; this
+  # map is used to annotate entries and to reject backups of unlisted VMs when
+  # allow_unlisted_vms is false.
+  allow_unlisted_vms: true
+  entries:
+    w11:
+      moid: "vm-29"
+      label: "Windows 11 workstation"
+
+# Remote sites this appliance fetches a report *from*, by name. Absent by
+# default, and that is the design: a site is meant to push, and only a site that
+# cannot reach this API — this one listens on loopback — needs the appliance to
+# read the report file the site already writes. Each fetch is one SSH command
+# that prints that file; the site is told nothing and backs up on its own, and a
+# site that does not answer leaves the previous report in place with its age,
+# which is what the staleness alarm is for.
+#
+# Enable one with:
+#   vmbackup sites --fetch          # every site below
+#   vmbackup sites --fetch ACME-DESK  # just this one
+# and the timer that runs the first of those every 15 minutes:
+#   systemctl enable --now vmbackup-sites.timer
+#
+# Before that works: install the appliance's public key
+# (/etc/vmbackup/site-fetch.key.pub, generated by install.sh) in the report
+# account's authorized_keys at the site, restricted to the command that prints
+# the report, and put the site's host key in /root/.ssh/known_hosts. The exact
+# authorized_keys line is in the project's design notes.
+#
+# sites:
+#   ACME-DESK:
+#     host: "203.0.113.198"
+#     # An account that can read the report and nothing else.
+#     user: "operator"
+#     id_file: "/etc/vmbackup/site-fetch.key"
+#     report_path: "/var/lib/vmbackup/report.json"
+#     port: 22
+#     timeout_seconds: 30
+
+# Three months of the agents' and desks' journals, kept on this manager
+# (vmbackup.journals). Each machine's journald keeps at most 1 GB
+# (vmbackup-agent-init, deploy-workstation); vmbackup-journals.timer pulls the
+# files it rotates out, hourly (each agent closes its file hourly: vmbackup-logging
+# baseline), zstd-compressed, and removes them after keep_days. The list is the allow-list. Read one with
+#   zstdcat FILE.journal.zst > /tmp/x.journal && journalctl --file /tmp/x.journal
+# journals:
+#   enabled: true
+#   dir: /var/lib/vmbackup/journals
+#   keep_days: 90
+#   key: /etc/vmbackup/journals.key   # pinned to vmbackup-journal-share on each machine
+#   hosts:
+#     ACME-PVE: operator@203.0.113.207
+
+# The agents' log forwarding (vmbackup.logforward; Hardening 8 and 10). Every agent
+# audits root's commands and deletes under /mnt into its journal, which the pull
+# above copies here hourly - that is the record off the machine where a site has
+# no syslog server. Where it has one, each agent can also send every line to it
+# as it is written (rsyslog, disk-assisted queue). Absent: not managed, nothing is
+# pushed. Present: vmbackup-logging.timer makes each agent match, through the
+# signed update channel; a forwarding file written on an agent by hand is set
+# aside. Settings, Log forwarding overrides this from the page.
+# log_forwarding:
+#   host: syslog.example.local     # empty: no forwarding, the journal copy only
+#   port: 514
+#   protocol: tcp                  # tcp (queued while the server is down) or udp
+#   sites:                         # only the sites that differ
+#     ACME-DOCKER: {host: ""}        # none for this one
+#     ACME-PVE: {host: 10.0.0.5, port: 1514, protocol: udp}

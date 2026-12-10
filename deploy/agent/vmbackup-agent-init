@@ -1,0 +1,712 @@
+#!/usr/bin/env bash
+#
+# Turn a freshly deployed agent template into a working site agent.
+#
+# The template boots with a generic identity, DHCP, no credentials and every
+# vmbackup timer switched off - deliberately, because an image must not come up
+# pushing disks or reporting under somebody else's site name. This is the one
+# command that makes it *this* site's agent, and it is meant to be run over SSH
+# on the new VM (the KVM installer runs it at the agent's first boot):
+#
+#   sudo vmbackup-agent-init \
+#       --site SITE-A --hypervisor libvirt --host 10.88.0.1 \
+#       --local /srv/repository \
+#       --appliance-key /root/appliance-agent.pub \
+#       --dispatch-key /root/dispatch.pub --manager-from 10.88.0.10
+#
+# A libvirt agent's VMs are scheduled on the manager. The other kinds of agent
+# are set up by this command too, with their own part, which it loads where it
+# is installed (agent-init-hypervisors.sh, beside it in a checkout or in
+# /usr/local/lib/vmbackup): their options are listed in --help then.
+#
+# Everything it writes is a config file, a key or a systemd enable, and it is
+# re-runnable: running it again with different values is how a deployed agent is
+# moved to another site or given another schedule.
+#
+set -euo pipefail
+
+SITE=""
+HOST=""
+NAS=""
+LOCAL=""
+NAS_MOUNT="/mnt/msshare"
+ROOT_PATH=""
+HOSTNAME_NEW=""
+APPLIANCE_KEY=""
+DISPATCH_KEY=""
+MANAGER_FROM=""
+CA_FILES=()
+SWAP=""
+HYPERVISOR=""
+NFS_VERSION="4.2"
+GROW=1
+ENABLE=1
+FORCE=0
+
+CONFIG_DIR=/etc/vmbackup
+SITE_CONFIG="$CONFIG_DIR/site.yaml"
+LIBVIRT_KEY=/root/.ssh/bootfact_libvirt
+VENV=/opt/vmbackup/venv/bin/python
+# What the summary and the timers say: a libvirt agent's, which the other
+# hypervisors' part replaces in hv_validate.
+SCHEDULE_LINE="kept by the manager"
+HOST_LINE=""
+TIMERS="vmbackup-intake.timer vmbackup-bootcheck.timer vmbackup-jobs.timer vmbackup-scrub.timer"
+TIMERS_OFF="vmbackup-schedule.timer"
+
+log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# The agent's admin account, which the manager's keys log in as: `operator` in
+# templates built from 2026-10-15, `admin` in the older ones. RHEL ships a system
+# account called operator (uid 11, home /root), so the name alone does not prove
+# it is ours: only one with its home in /home is.
+if [[ "$(getent passwd operator | cut -d: -f6)" == "/home/operator" ]]; then
+  AGENT_USER=operator
+elif getent passwd admin >/dev/null; then
+  # shellcheck disable=SC2209  # a user name, not the admin command
+  AGENT_USER=admin
+else
+  AGENT_USER=""     # checked where a key is installed; --help must still work
+fi
+
+# The other hypervisors' part: their options, checks and settings, as the hv_*
+# functions called below. Beside this script in a checkout, or installed by an
+# update bundle built where it exists; the public release has none.
+HV_PART=""
+for candidate in "$(dirname "$(readlink -f "$0")")/../hyperv/agent-init-hypervisors.sh" \
+                 /usr/local/lib/vmbackup/agent-init-hypervisors.sh; do
+  if [[ -f "$candidate" ]]; then HV_PART=$candidate; break; fi
+done
+# shellcheck source=/dev/null
+[[ -n "$HV_PART" ]] && . "$HV_PART"
+has() { declare -F "$1" >/dev/null; }
+# A step of that part, for the agents it sets up (a libvirt agent is this file's).
+hv() { if [[ "$HYPERVISOR" != "libvirt" ]] && has "$1"; then "$1"; fi; }
+
+usage() {
+  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+
+Required:
+  --site NAME              the name this agent reports under (SITE-A, ...)
+  --hypervisor NAME        what this agent backs up: libvirt (a plain KVM host)
+  --host ADDRESS           the hypervisor this agent drives (a KVM host: its
+                           address on the private agent network)
+  --nas HOST:/export       the share that holds the repository
+  --local PATH             or: the repository on storage mounted at PATH, no NAS.
+                           Only for an agent on hardware (a physical machine, whose
+                           storage its owner sizes); never for an agent VM, which
+                           keeps its backups on a share (docs/ADMIN-GUIDE.md, 4)
+
+Optional:
+  --nas-mount PATH         where to mount the share (default: /mnt/msshare)
+  --root PATH              repository root (default: <nas-mount>/vmbackup)
+  --hostname NAME          set the hostname (default: vmbackup-agent-<site>)
+  --appliance-key FILE     public key the appliance fetches reports with
+  --dispatch-key FILE      public key the manager sends jobs with; installed
+                           with the forced command, so the key can only receive
+                           a job or report results
+  --manager-from ADDRESS   the address(es) the manager connects from, comma-
+                           separated: both keys are accepted from there alone
+                           (from=)
+  --nfs-version V          NFS version for the share's fstab entry (default: 4.2)
+  --swap SIZE              create a swapfile, e.g. 2G (default: none)
+  --ca-file FILE           your organisation's CA certificate(s), trusted
+                           system-wide (bootfact-trust-ca); repeatable
+  --no-grow                do not grow the root filesystem to fill the disk
+  --no-enable              configure but leave the timers off (staging)
+  --keep-deploy-key        no effect (kept for old runbooks): the build key stays until seal-machine.sh
+  --force                  proceed even if this agent is already configured
+EOF
+  if has hv_usage; then hv_usage; fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --site) SITE="${2:-}"; shift 2 ;;
+    --host) HOST="${2:-}"; shift 2 ;;
+    --nas) NAS="${2:-}"; shift 2 ;;
+    --nas-mount) NAS_MOUNT="${2:-}"; shift 2 ;;
+    --local) LOCAL="${2:-}"; shift 2 ;;
+    --root) ROOT_PATH="${2:-}"; shift 2 ;;
+    --hostname) HOSTNAME_NEW="${2:-}"; shift 2 ;;
+    --appliance-key) APPLIANCE_KEY="${2:-}"; shift 2 ;;
+    --dispatch-key) DISPATCH_KEY="${2:-}"; shift 2 ;;
+    --manager-from) MANAGER_FROM="${2:-}"; shift 2 ;;
+    --nfs-version) NFS_VERSION="${2:-}"; shift 2 ;;
+    --swap) SWAP="${2:-}"; shift 2 ;;
+    --ca-file) CA_FILES+=("${2:-}"); shift 2 ;;
+    --hypervisor) HYPERVISOR="${2:-}"; shift 2 ;;
+    --no-grow) GROW=0; shift ;;
+    --no-enable) ENABLE=0; shift ;;
+    --keep-deploy-key) shift ;;  # no effect: see usage
+    --force) FORCE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    # hv_option sets HV_SHIFT to the words it took, or fails for one it does not know.
+    *) if has hv_option && hv_option "$@"; then shift "$HV_SHIFT"; else die "unknown option: $1 (try --help)"; fi ;;
+  esac
+done
+
+[[ $EUID -eq 0 ]] || die "run this as root (sudo)"
+[[ -n "$AGENT_USER" ]] || die "this machine has no agent admin account (operator with /home/operator, or admin): it is not built from an agent template"
+[[ -n "$SITE" ]] || die "--site is required"
+# Written into authorized_keys inside quotes: addresses only, so it can never
+# close the quote and add an option of its own.
+[[ -z "$MANAGER_FROM" || "$MANAGER_FROM" =~ ^[0-9a-fA-F.:,/]+$ ]] \
+  || die "--manager-from: addresses only (comma-separated, CIDR allowed): $MANAGER_FROM"
+if [[ "$HYPERVISOR" == "libvirt" ]]; then
+  # A plain KVM host (deploy/libvirt): the manager schedules each domain's
+  # capture, and the host is reached through libvirt, checked below.
+  [[ -n "$HOST" ]] || die "--host is required (the KVM host's address on the private agent network)"
+  HOST_LINE=$HOST
+elif ! has hv_validate; then
+  die "--hypervisor ${HYPERVISOR:-(none)}: this installation sets up libvirt agents (--hypervisor libvirt)"
+fi
+# Every agent's, a libvirt one's too: its options must not be given for one.
+if has hv_validate; then hv_validate; fi
+if [[ -n "$LOCAL" ]]; then
+  # The repository on a local disk (the KVM release): no NFS at all. Its mount is
+  # declared in site.yaml, and vmbackup-repository-mount.service (which every
+  # repository unit requires) refuses to let anything run while it is absent.
+  [[ -z "$NAS" ]] || die "--nas and --local are alternatives: name one"
+  [[ "$LOCAL" == /* ]] || die "--local must be an absolute path"
+  NAS_MOUNT="$LOCAL"
+else
+  [[ -n "$NAS" ]] || die "--nas is required (or --local PATH on an agent running on hardware, never in a VM)"
+  [[ "$NAS" == *:* ]] || die "--nas must look like host:/export"
+fi
+[[ -n "$ROOT_PATH" ]] || ROOT_PATH="$NAS_MOUNT/vmbackup"
+HOSTNAME_NEW="${HOSTNAME_NEW:-vmbackup-agent-$(echo "$SITE" | tr '[:upper:]' '[:lower:]')}"
+
+if grep -q '^  [A-Za-z0-9]' "$SITE_CONFIG" 2>/dev/null && [[ $FORCE -eq 0 ]]; then
+  die "this agent already schedules VMs in $SITE_CONFIG; pass --force to replace it"
+fi
+# --- grow into the disk the deployment gave us ------------------------------
+# A template is deliberately small; a deployed VM is usually given a bigger disk
+# and the root filesystem has to grow into it, or the extra space is unusable.
+#
+# `parted resizepart` is the obvious tool and the wrong one here: on a *busy*
+# root disk it writes the new partition table and then waits for a kernel re-read
+# that never comes. Measured on the first deployment: it hung twice, left the
+# partition grown, and killed the script before anything else was configured.
+# sfdisk with --no-reread writes the entry and returns, and the kernel is told
+# afterwards - which is exactly what cloud-utils-growpart does, for this reason.
+if [[ $GROW -eq 1 ]]; then
+  root_source="$(findmnt -no SOURCE /)"
+  root_disk="$(lsblk -no PKNAME "$root_source" 2>/dev/null || true)"
+  if [[ -n "$root_disk" ]]; then
+    disk="/dev/$root_disk"
+    part_num="$(echo "$root_source" | grep -oE '[0-9]+$' || true)"
+    if [[ -n "$part_num" ]]; then
+      disk_size="$(blockdev --getsize64 "$disk")"
+      part_end="$(parted --script --machine "$disk" unit B print 2>/dev/null |
+                  awk -F: -v n="$part_num" '$1==n {gsub(/B/,"",$3); print $3}')"
+      # A megabyte short of the end is a partition that already fills the disk:
+      # GPT keeps a backup header there, and asking for the last byte would be a
+      # change for nothing.
+      if [[ -n "$part_end" ]] && (( part_end < disk_size - 1048576 )); then
+        log "growing the root partition to fill $(numfmt --to=iec "$disk_size")"
+        if timeout 60 sfdisk --force --no-reread -N "$part_num" "$disk" <<< ", +" >/dev/null 2>&1; then
+          # Every call is bounded, including this one: telling a *busy* disk
+          # about a new partition table is what hung here (twice, in two
+          # different tools), and a deployment must not stop half-configured
+          # because a kernel ioctl did not return.
+          timeout 20 partx -u "$disk" >/dev/null 2>&1             || timeout 20 partprobe "$disk" >/dev/null 2>&1 || true
+          sleep 1
+          if timeout 180 resize2fs "$root_source" >/dev/null 2>&1; then
+            log "  root is now $(df -h / | awk 'NR==2 {print $2}')"
+          else
+            # The table is on disk even when the running kernel will not take it,
+            # so a reboot finishes this - and systemd-growfs, which the template
+            # puts on the root mount, does it during that boot without anybody
+            # having to remember.
+            warn "the partition grew but this kernel did not pick it up; a reboot will finish it (the root mount carries x-systemd.growfs)"
+            if ! grep -q 'x-systemd.growfs' /etc/fstab; then
+              sed -i "s|\(^UUID=[^ ]*[[:space:]]\/[[:space:]]*ext4[[:space:]]*\)\([^[:space:]]*\)|\1\2,x-systemd.growfs|" /etc/fstab
+              systemctl daemon-reload
+            fi
+          fi
+        else
+          warn "could not grow the partition (sfdisk failed or timed out); the filesystem stays at $(df -h / | awk 'NR==2 {print $2}')"
+        fi
+      fi
+    fi
+  fi
+fi
+
+# --- the organisation's CAs (--ca-file) ---------------------------------------
+# Before anything reaches the network: a syslog server, an S3 endpoint or an NFS
+# server's tooling signed by the organisation's own CA is then checked, not refused.
+if [[ ${#CA_FILES[@]} -gt 0 ]]; then
+  trust_ca=""
+  for candidate in "$(dirname "$(readlink -f "$0")")/../trust-ca.sh" /usr/local/sbin/bootfact-trust-ca; do
+    [[ -f "$candidate" ]] && { trust_ca=$candidate; break; }
+  done
+  [[ -n "$trust_ca" ]] || die "--ca-file: no trust-ca.sh here (an agent update brings bootfact-trust-ca)"
+  log "trusting the organisation's CA certificate(s)"
+  bash "$trust_ca" "${CA_FILES[@]}" || die "the CA file(s) were not trusted (above)"
+fi
+
+# --- identity ---------------------------------------------------------------
+log "setting the hostname to $HOSTNAME_NEW"
+hostnamectl set-hostname "$HOSTNAME_NEW"
+if ! grep -qE "[[:space:]]$HOSTNAME_NEW([[:space:]]|$)" /etc/hosts; then
+  printf '127.0.1.1   %s\n' "$HOSTNAME_NEW" >> /etc/hosts
+fi
+
+# --- a distinct NFSv4 client identity, or the sites evict each other ---------
+# The Linux NFSv4 client identifies itself to the server by an *owner string*
+# built from the hostname, and `nfs4_unique_id` is appended to it when set. Two
+# agents with the same hostname therefore present the same owner: the server
+# keeps one client per owner, so every registration revokes the other's state.
+# Measured 2026-09-24 on nas01.lab: ACME-DESK and ACME-PVE were both named
+# `vmbackup-agent` with an empty nfs4_unique_id, and the server logged ~240
+# `rpc.mountd` attach/detach events an hour, alternating between the two, with
+# only one client ever registered. ACME-DESK lost 1-2 locks every ~61 s, and reads
+# with many requests in flight (`qemu-img convert`) failed with EIO while a
+# one-request-at-a-time reader survived. The hostname default above is unique per
+# site; this write makes the identity unique even if the hostname is not, and the
+# warning catches the case that caused it.
+NFS_UNIQUE_ID="vmbackup-agent-$(echo "$SITE" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '-')"
+if [[ -z "$LOCAL" ]]; then
+install -d -m 0755 /etc/modprobe.d
+printf 'options nfs nfs4_unique_id=%s\n' "$NFS_UNIQUE_ID" > /etc/modprobe.d/nfs-unique-id.conf
+log "NFSv4 client identity: nfs4_unique_id=$NFS_UNIQUE_ID (applies at next boot)"
+if [[ "$HOSTNAME_NEW" == "vmbackup-agent" || "$HOSTNAME_NEW" == "localhost" ]]; then
+  warn "the hostname is '$HOSTNAME_NEW', which every unconfigured clone shares."
+  warn "  NFSv4 owners would collide with another site's agent on the same NAS."
+  warn "  The nfs4_unique_id above disambiguates it at next boot; reboot the agent"
+  warn "  (or remount the share) for it to take effect."
+fi
+fi  # no NFS identity for a local repository
+
+# --- a journal that survives a reboot ---------------------------------------
+# An incident is traced afterwards from the agent's own log. Most agents kept
+# theirs only because the template left /var/log/journal in place; ACME-WINPC's did
+# not, and its log ended at every reboot (found 2026-10-14, while tracing a
+# Proxmox node outage on ACME-PVE). Explicit, so no template can lose it.
+install -d -m 0755 /etc/systemd/journald.conf.d
+# At most 1 GB here: the manager pulls what journald rotates out and keeps it
+# three months (vmbackup.journals, `journals.hosts` in its config).
+printf '%s\n' '# Bootfact: keep the journal across reboots, 1 GB here (vmbackup-agent-init).' \
+  '[Journal]' 'Storage=persistent' 'SystemMaxUse=1G' > /etc/systemd/journald.conf.d/bootfact-persistent.conf
+systemctl restart systemd-journald 2>/dev/null && journalctl --flush 2>/dev/null || true
+log "journal: persistent (/var/log/journal)"
+# The audit trail (vmbackup-logging baseline): root's commands and deletes under
+# /mnt into that journal, closed hourly so the manager's pull has it off this
+# machine within the hour. Forwarding to the site's syslog server is set at the
+# seal and by the manager (vmbackup.logforward), not here.
+if [ -x /usr/local/sbin/vmbackup-logging ] || install -m 0755 -o root -g root \
+     /opt/vmbackup/vmbackup/agentlogging.py /usr/local/sbin/vmbackup-logging 2>/dev/null; then
+  if /usr/local/sbin/vmbackup-logging baseline >/dev/null; then
+    log "audit trail: root-exec and mnt-delete, to the journal, closed hourly"
+  else
+    warn "the audit baseline did not complete: run vmbackup-logging baseline and read why"
+  fi
+else
+  warn "no vmbackup-logging: this agent's code predates it (update it from the manager)"
+fi
+
+# --- the share that holds the repository ------------------------------------
+# _netdev and nofail: the agent must come up even when the NAS is down, because
+# sshd and its own configuration have nothing to do with whether it is reachable.
+#
+# The NFS version is a parameter because it is a property of the *server*, and
+# getting it wrong is not a warning: the share simply never mounts. The default
+# is 4.2, which `the project's design notes` has always specified for this share
+# because 4.2 answers SEEK_DATA/SEEK_HOLE, so a digest and a convert walk the
+# data (~2.7 GiB here) instead of the apparent size (32 GiB) - measured ~26 s
+# against ~300 s. It was 4.1 for a while because the first 4.2 entry was written
+# against a NAS that answered only 4.1; measured 2026-09-24 on `nas01.lab`,
+# that is no longer the trade it looked like. During that day's fault window
+# `qemu-img convert` failed with EIO seven times on `vers=4.1` (3.79-6.26 GiB,
+# including `-m 1`, `-T none` and GRO off) while `dd` at the failing offsets
+# succeeded and the agent's sparse digest matched. That was first read as 4.1
+# being faulty; it was not. The fault was two clients sharing one NFSv4 owner
+# string (above), which failed 4.2 once too, so no version is at fault: 3 and 4.1
+# simply read ~11x more and so spend ~11x longer inside any such window. Keep
+# `--nfs-version 4.1` (or 3) for a server that genuinely answers nothing newer.
+case "$NFS_VERSION" in
+  3|4.1)
+    warn "vers=$NFS_VERSION costs this estate more than 4.2 (docs/NFS.md):"
+    warn "  * 3 and 4.1 cannot report sparse files (SEEK arrived in 4.2), so a digest"
+    warn "    and a convert read the whole apparent size: ~300 s against ~26 s on 4.2."
+    warn "  * they also read ~11x more, so they spend ~11x longer inside any"
+    warn "    transient read fault. That fault was an NFSv4 identity collision, not"
+    warn "    this version - fix the identity, not the version."
+    warn "  vers=4.2 is the version measured working and is the default."
+    ;;
+esac
+if [[ -n "$LOCAL" ]]; then
+  if mountpoint -q "$LOCAL"; then
+    log "repository on the local disk mounted at $LOCAL"
+  else
+    die "$LOCAL is not a mount point: the repository would fill this agent's system disk - mount the repository disk there first (the KVM installer does), then run this again"
+  fi
+else
+log "mounting $NAS at $NAS_MOUNT (nfs vers=$NFS_VERSION)"
+mkdir -p "$NAS_MOUNT"
+nfs_options="vers=$NFS_VERSION,hard,timeo=600,retrans=2,nosuid,nodev,_netdev,nofail"
+if grep -qE "[[:space:]]${NAS_MOUNT}[[:space:]]" /etc/fstab; then
+  # Repair the version on the line that is already there. An earlier run of this
+  # script wrote 4.2, and skipping the line because "the share is already in
+  # fstab" would leave the wrong version in place for every reboot to come.
+  sed -i -E "\|^[^#].*[[:space:]]${NAS_MOUNT}[[:space:]]|s|vers=[0-9]+(\.[0-9]+)?|vers=${NFS_VERSION}|" /etc/fstab
+else
+  printf '%s  %s  nfs  %s  0 0\n' "$NAS" "$NAS_MOUNT" "$nfs_options" >> /etc/fstab
+fi
+if mountpoint -q "$NAS_MOUNT"; then
+  log "  already mounted"
+elif mount_said=$(mount "$NAS_MOUNT" 2>&1); then
+  log "  mounted"
+else
+  # Never "carry on and mount later": the folder below would then be made on this
+  # machine's own disk, under the empty mount point (KB-135).
+  die "could not mount $NAS at $NAS_MOUNT (${mount_said##*$'\n'}); the fstab entry is written - fix the export (write access for this agent, root mapped, NFS 4.2), then run this again"
+fi
+fi  # the NFS share
+# The repository: on the share, and writable by root there - checked now, not by
+# the first backup (KB-135).
+repo_mount=${LOCAL:-$NAS_MOUNT}
+case "$ROOT_PATH" in
+  "$repo_mount"|"$repo_mount"/*) ;;
+  *) die "--root $ROOT_PATH is not on the repository's mount $repo_mount: it would be written to this machine's own disk" ;;
+esac
+mountpoint -q "$repo_mount" || die "$repo_mount is not mounted: nothing may write the repository onto this machine's own disk"
+mkdir -p "$ROOT_PATH" 2>/dev/null \
+  || die "could not create $ROOT_PATH on the share: the export must give this agent write access with root mapped (KB-135)"
+probe="$ROOT_PATH/.vmbackup-init-probe"
+{ echo probe > "$probe" && rm -f "$probe"; } 2>/dev/null \
+  || die "$ROOT_PATH is not writable as root: the export must map root to a user that owns the dataset (KB-135)"
+log "repository $ROOT_PATH is on $repo_mount and writable"
+
+# --- the hypervisor this agent drives ---------------------------------------
+# A libvirt agent's key to its host is made further down; the other hypervisors'
+# credentials, and the keys their hosts push with, are their part's.
+hv hv_setup
+
+# --- keys -------------------------------------------------------------------
+# Each of the manager's keys can run one command and nothing else, and with
+# --manager-from only from the manager's address. The options are this script's,
+# never the key file's: a .pub straight from ssh-keygen used to be appended as it
+# was, which gave the report key a shell (found 2026-12-03, review of 0.2.2).
+REPORT_COMMAND="cat /var/lib/vmbackup/report.json"
+FORCED_COMMAND=/usr/local/bin/vmbackup-agent-jobs-forced
+FROM_OPTION=""
+[[ -z "$MANAGER_FROM" ]] || FROM_OPTION=",from=\"$MANAGER_FROM\""
+
+# authorize_key FILE COMMAND COMMENT: FILE's key, forced to COMMAND. A line that
+# holds the same key already is replaced, so running this again mends an entry
+# an older version wrote without its options; a rotated key is added beside it.
+authorize_key() {
+  local file="$1" command="$2" comment="$3" key_material keys
+  [[ -f "$file" ]] || die "$file does not exist"
+  # The key type and its base64, wherever the options in the file end.
+  key_material="$(awk '{for (i = 1; i < NF; i++) if ($i ~ /^(ssh-|ecdsa-|sk-)/) {print $i" "$(i+1); exit}}' "$file")"
+  [[ -n "$key_material" ]] || die "$file does not look like a public key"
+  install -d -m 0700 -o "$AGENT_USER" -g "$AGENT_USER" "/home/$AGENT_USER/.ssh"
+  keys="/home/$AGENT_USER/.ssh/authorized_keys"
+  # Merge, never truncate. This once overwrote the file, which silently removed
+  # the operator's deploy key and the dispatch key - measured twice, on two
+  # hypervisors, as "Permission denied (publickey)" for the fetch and for the
+  # dispatch channel, and once as an agent nobody could log into.
+  touch "$keys"
+  { grep -vF "$key_material" "$keys" || true
+    printf 'restrict,command="%s"%s %s %s\n' "$command" "$FROM_OPTION" "$key_material" "$comment"
+  } > "$keys.new"
+  install -m 0600 -o "$AGENT_USER" -g "$AGENT_USER" "$keys.new" "$keys"
+  rm -f "$keys.new"
+}
+
+if [[ -n "$APPLIANCE_KEY" ]]; then
+  log "installing the manager's report key for $AGENT_USER (it can read the report, nothing else)"
+  authorize_key "$APPLIANCE_KEY" "$REPORT_COMMAND" vmbackup-report-key
+else
+  warn "no --appliance-key: the manager cannot fetch this site's reports until its fetch key is installed"
+fi
+
+# The manager's dispatch key. It is a *different* credential from the fetch key:
+# that one may read one report file, this one may write one job document into one
+# directory. Installing it used to be hand-wiring on every deployment, which
+# meant the entry most likely to be forgotten was the one that carries work.
+if [[ -n "$DISPATCH_KEY" ]]; then
+  # Never authorise the key without the program that constrains it: without the
+  # forced command the dispatch key is a login as the admin account, which is a far wider
+  # credential than the manager needs or should hold.
+  [[ -x "$FORCED_COMMAND" ]] || die "$FORCED_COMMAND is not installed, so a dispatch key would open a shell; the template installs it, so fix the template before authorising dispatch here"
+  log "authorising the manager's dispatch key for $AGENT_USER (forced command only)"
+  authorize_key "$DISPATCH_KEY" "$FORCED_COMMAND" vmbackup-dispatch-key
+else
+  warn "no --dispatch-key: the manager can fetch this agent's reports but cannot send it jobs"
+fi
+[[ -n "$MANAGER_FROM" || -z "$APPLIANCE_KEY$DISPATCH_KEY" ]] \
+  || warn "no --manager-from: the manager's keys work from any address; give it to pin them to the manager"
+
+# --- the schedule -----------------------------------------------------------
+if [[ "$HYPERVISOR" == "libvirt" ]]; then
+  log "writing the site configuration (the manager schedules its VMs)"
+fi
+install -d -m 0755 "$CONFIG_DIR"
+{
+  echo "# Written by vmbackup-agent-init for site $SITE at $(date -u +%Y-%m-%dT%H:%M:%SZ)."
+  echo "# The rules are the appliance's own (vmbackup.schedulemath), applied here."
+  echo "# time_of_day is this agent's local time unless a timezone is given."
+  # The site's own name, because the job runner reads it from this file; without
+  # it the runner falls back to the hostname, and every dispatched job is then
+  # refused with "the job is for 'ACME-DESK', and this is 'vmbackup-agent'".
+  echo "site: $SITE"
+  # Which hypervisor this agent drives. Declared here because it decides what the
+  # agent may be asked to do, not just what it is: the job runner reads this to
+  # refuse a kind it does not do with a sentence instead of failing inside an import.
+  echo "hypervisor: \"$HYPERVISOR\""
+  # Where this agent writes, in the same file the job runner and the report read.
+  # Capacity is measured, not declared; the location has to be declared, because
+  # the appliance cannot reach a site's share to find out for itself.
+  echo "storage:"
+  echo "  nas: \"$NAS\""
+  echo "  mount: \"$NAS_MOUNT\""
+  echo "  root: \"$ROOT_PATH\""
+  echo "grace_seconds: 21600"
+  echo "retry_seconds: 900"
+  hv hv_site_config
+  if [[ "$HYPERVISOR" == "libvirt" ]]; then
+    # How this agent reaches its KVM host (vmbackup.libvirtcapture): libvirt's RPC
+    # over SSH as the host's restricted 'bootfact' account, NBD on the same
+    # private address. The key is made below; host-setup.sh installs its .pub.
+    echo
+    echo "libvirt:"
+    echo "  uri: \"qemu+ssh://bootfact@$HOST/system?keyfile=$LIBVIRT_KEY\""
+    echo "  nbd_host: \"$HOST\""
+    echo "  full_every: 7"
+    # No restore_pool: unset, a restore or a boot check uses the pool "default"
+    # where the host has one, else host-setup.sh's (libvirtrestore.choose_pool).
+    # Written as "default" until 2026-11-16, which a host without one failed.
+  fi
+  echo
+  echo "schedules:"
+  hv hv_schedules
+} > "$SITE_CONFIG"
+chmod 0644 "$SITE_CONFIG"
+# 0755, not 0750: the report lives here and the appliance reads it as the admin
+# account through the forced `cat`, so that account has to be able to traverse this directory. At 0750 the
+# fetch failed with "Permission denied" on a file the agent had just written.
+install -d -m 0755 /var/lib/vmbackup
+# The dispatch queue. The manager's key runs as the admin account, so it has to own the
+# directory it writes into; the results are the agent's own record, written by
+# the root runner and only read back through the forced command, so they stay
+# root's. The template build excludes /var/lib/vmbackup/* from the image, which
+# is why a deployed agent needs these made here and not only at template time.
+install -d -m 0770 -o "$AGENT_USER" -g "$AGENT_USER" /var/lib/vmbackup/jobs
+install -d -m 0755 -o root -g root /var/lib/vmbackup/results
+
+# The shipped units carry one site's repository, site name and hypervisor. They
+# are examples, and an agent that keeps them does not merely misconfigure: it
+# reports itself as another site. The first Proxmox agent said ACME-DESK/hyperv
+# until these were rewritten, and a report that names the wrong site is the one
+# failure this project treats as worst, so the rewriting belongs here rather than
+# in a README somebody has to remember.
+retarget_units() {
+  local units=(/etc/systemd/system/vmbackup-intake.service
+               /etc/systemd/system/vmbackup-jobs.service
+               /etc/systemd/system/vmbackup-bootcheck.service
+               /etc/systemd/system/vmbackup-schedule.service)
+  local intake=/etc/systemd/system/vmbackup-intake.service u old_mount
+  [[ -f "$intake" ]] || { warn "no vmbackup-intake.service to retarget"; return 0; }
+  # No unit names the mount since 2026-10-27 (vmbackup-repository-mount.service does):
+  # a grep that finds nothing is the usual case, and under pipefail it must not end
+  # the script - it did, silently, for every agent set up after that day.
+  old_mount="$( { grep -h '^RequiresMountsFor=' "${units[@]}" 2>/dev/null || true; } | head -1 | cut -d= -f2)"
+  for u in "${units[@]}"; do
+    [[ -f "$u" ]] || continue
+    [[ -n "$old_mount" && "$old_mount" != "$NAS_MOUNT" ]] && sed -i "s|$old_mount|$NAS_MOUNT|g" "$u"
+    sed -i -E "s|--root [^ ]+|--root $ROOT_PATH|g" "$u"
+    sed -i -E "s|--site-name [^ ]+|--site-name $SITE|g" "$u"
+    sed -i -E "s|--hypervisor [a-z]+|--hypervisor $HYPERVISOR|g" "$u"
+    sed -i -E "s|^RequiresMountsFor=.*|RequiresMountsFor=$NAS_MOUNT|" "$u"
+  done
+  # The intake is the unit that names the site and what it is; add what it lacks.
+  grep -q -- "--site-name" "$intake" || sed -i -E "s|(--report-file )|--site-name $SITE \1|" "$intake"
+  grep -q -- "--hypervisor" "$intake" || sed -i -E "s|(--report-file )|--hypervisor $HYPERVISOR \1|" "$intake"
+  systemctl daemon-reload
+  log "retargeted the agent units: $SITE, $HYPERVISOR, $ROOT_PATH on $NAS_MOUNT"
+  # Regenerate the report now, so what the appliance fetches next describes this
+  # site rather than whatever the shipped units last said.
+  systemctl start vmbackup-intake.service >/dev/null 2>&1 || true
+}
+retarget_units
+
+# --- a swapfile, if asked for -----------------------------------------------
+if [[ -n "$SWAP" ]]; then
+  log "creating a $SWAP swapfile"
+  if [[ ! -f /swapfile ]]; then
+    fallocate -l "$SWAP" /swapfile || die "could not allocate $SWAP for /swapfile"
+    chmod 0600 /swapfile
+    mkswap /swapfile >/dev/null
+  fi
+  grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+  swapon /swapfile 2>/dev/null || warn "could not enable swap now; it will be used after a reboot"
+fi
+
+# --- the guest agent for what this VM runs on --------------------------------
+# Chosen by the virtualisation this VM is under, not by what it backs up: an
+# agent may back up one kind of host while running on another.
+case "$(systemd-detect-virt 2>/dev/null)" in
+  microsoft) systemctl enable --now hypervkvpd hypervvssd hypervfcopyd >/dev/null 2>&1 || true ;;
+  kvm|qemu)  systemctl enable --now qemu-guest-agent >/dev/null 2>&1 || true ;;
+  vmware)    systemctl enable --now vmtoolsd >/dev/null 2>&1 || true ;;
+  *)         : ;;
+esac
+
+# --- a libvirt agent's key to its host ---------------------------------------
+if [[ "$HYPERVISOR" == "libvirt" ]]; then
+  install -d -m 0700 /root/.ssh
+  if [[ ! -f "$LIBVIRT_KEY" ]]; then
+    ssh-keygen -q -t ed25519 -N "" -C "bootfact agent $SITE to its KVM host" -f "$LIBVIRT_KEY"
+  fi
+  # The host's key is pinned on first contact here, at init, by a person; after
+  # that a changed host key stops every capture instead of being accepted.
+  if ! grep -q "^Host $HOST\$" /root/.ssh/config 2>/dev/null; then
+    printf 'Host %s\n    User bootfact\n    IdentityFile %s\n    IdentitiesOnly yes\n    StrictHostKeyChecking yes\n    UserKnownHostsFile /root/.ssh/known_hosts_libvirt\n' \
+      "$HOST" "$LIBVIRT_KEY" >> /root/.ssh/config
+    chmod 0600 /root/.ssh/config
+  fi
+  if ! ssh-keygen -F "$HOST" -f /root/.ssh/known_hosts_libvirt >/dev/null 2>&1; then
+    ssh-keyscan -t ed25519 "$HOST" 2>/dev/null > /root/.ssh/known_hosts_libvirt.new || true
+    if [[ -s /root/.ssh/known_hosts_libvirt.new ]]; then
+      mv /root/.ssh/known_hosts_libvirt.new /root/.ssh/known_hosts_libvirt
+      log "the KVM host's key, pinned: $(ssh-keygen -lf /root/.ssh/known_hosts_libvirt | awk '{print $2}') - compare it with the host's own"
+    else
+      rm -f /root/.ssh/known_hosts_libvirt.new
+      warn "could not read $HOST's SSH key: is the private agent network up?"
+    fi
+  fi
+  log "the libvirt key; on the KVM host run: host-setup.sh --agent-key '$(cat "$LIBVIRT_KEY.pub")' --agent-ip <this agent's address there>"
+fi
+
+# --- the weekly scan of this agent's own system -------------------------------
+# Every appliance VM scans itself (deploy/clamav), as a KVM appliance's agent does
+# from its first boot: before 2026-11-03 only that one did, and a vSphere, Hyper-V
+# or computers agent set up here never scanned (enable-agent-syscan.sh put the
+# existing ones on it). ClamAV's signatures come from the manager over the dispatch
+# key, into a folder that key's account owns; the repository is left out. Skipped,
+# and said, where it cannot work: no ClamAV, no dispatch key, or too little memory -
+# its clamd holds about 1 GB, and on 512 MiB Hyper-V agents with dynamic memory it
+# was killed within two seconds (ACME-DESK, 2026-11-03: the VM did not grow in time).
+# The caller's kit first (a KVM appliance's first boot passes its bundle's).
+for kit in "${SYSCAN_KIT:-}" "$(dirname "$(readlink -f "$0")")/../clamav" /usr/local/lib/vmbackup/clamav; do
+  SYSCAN_KIT=""
+  [[ -n "$kit" ]] || continue
+  [[ -f "$kit/install-syscan.sh" ]] && { SYSCAN_KIT="$kit"; break; }
+done
+memory_mib=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+syscan_line=""
+if [[ -z "$SYSCAN_KIT" ]]; then
+  syscan_line="not set up: no scan kit here (an agent update brings it)"
+elif ! command -v clamscan >/dev/null || ! command -v sigtool >/dev/null; then
+  syscan_line="not set up: ClamAV is not installed (enable-agent-syscan.sh on the manager installs it)"
+elif [[ -z "$DISPATCH_KEY" ]]; then
+  syscan_line="not set up: no dispatch key, so the manager could send no signatures"
+elif (( memory_mib < 1800 )); then
+  syscan_line="not set up: ${memory_mib} MiB is too little for ClamAV's signatures (give this VM 2 GiB, then enable-agent-syscan.sh)"
+else
+  busy=()
+  for unit in vmbackup-jobs.service vmbackup-intake.service vmbackup-bootcheck.service vmbackup-scrub.service \
+              vmbackup-schedule.service; do
+    systemctl cat "$unit" >/dev/null 2>&1 && busy+=("$unit")
+  done
+  log "the weekly malware scan of this agent's own system"
+  bash "$SYSCAN_KIT/install-syscan.sh" --database /var/lib/vmbackup-syscan/db --owner "$AGENT_USER" \
+    --exclude "$NAS_MOUNT" --freshclam-off --busy "${busy[*]}" \
+    --next-work "$VENV /usr/local/bin/vmbackup-site-jobs.py next-slot" \
+    || die "could not set up the system scan ($SYSCAN_KIT/install-syscan.sh)"
+  syscan_line="weekly, signatures from the manager"
+fi
+if [[ "$syscan_line" == not* ]]; then
+  warn "system scan $syscan_line"
+  # Kept on the agent, so its report says why it is not scanned (vmbackup.syscan.OFF_FILE).
+  "$VENV" /usr/local/bin/vmbackup-site-jobs.py syscan-off --off not_set_up --by vmbackup-agent-init \
+      --memory-mib "$memory_mib" --floor-mib 1800 --reason "${syscan_line#not set up: }" >/dev/null 2>&1 \
+    || warn "could not record why there is no system scan (vmbackup-site-jobs.py syscan-off)"
+fi
+
+# --- turn the agent on ------------------------------------------------------
+if [[ $ENABLE -eq 1 ]]; then
+  log "enabling the agent's timers"
+  # vmbackup-jobs.timer is the one that makes the dispatch channel do anything.
+  # It was omitted here, so a correctly keyed agent accepted every job and ran
+  # none of them: the manager saw "offered" forever, and the queue filled up with
+  # documents nothing was going to read.
+  # vmbackup-scrub.timer re-reads the repository against its digests; before
+  # 2026-10-16 only an update bundle enabled it, so a fresh agent never scrubbed.
+  # A plain KVM host pushes nothing, so the schedule timer (a pushing host's)
+  # stays off: this agent's own schedule runs in the job runner.
+  if [[ -n "$TIMERS_OFF" ]]; then
+    # shellcheck disable=SC2086 # a list of unit names
+    systemctl disable --now $TIMERS_OFF >/dev/null 2>&1 || true
+  fi
+  # shellcheck disable=SC2086
+  systemctl enable $TIMERS >/dev/null 2>&1
+  # shellcheck disable=SC2086
+  systemctl start $TIMERS
+else
+  log "leaving the timers off (--no-enable)"
+fi
+
+# --- does it actually work? -------------------------------------------------
+# A libvirt agent's way into its host is checked by whoever runs this next (the
+# KVM installer does, at once); the other hypervisors' part checks its own.
+hv hv_check
+
+agent_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+if [[ -n "$DISPATCH_KEY" ]]; then
+  dispatch_line="key installed, $(systemctl is-active vmbackup-jobs.timer 2>/dev/null || echo inactive)"
+else
+  dispatch_line="no dispatch key: this agent accepts no jobs"
+fi
+# Not inside the here-document: bash refuses an apostrophe in a ${...:-word}
+# there ("bad substitution"), which ended the KVM installer's first walk-through
+# with every step done and the summary failed.
+if [[ -n "$NAS" ]]; then
+  repo_line="$NAS"
+else
+  repo_line="this agent's own disk ($LOCAL): lost with the host, so copy it offsite"
+fi
+cat <<EOF
+
+This agent is configured for site $SITE.
+
+  site name     $SITE
+  hypervisor    $HYPERVISOR at $HOST_LINE
+  repository    $ROOT_PATH on $repo_line
+  schedule      $SCHEDULE_LINE
+  timers        active: $(for t in intake jobs schedule bootcheck scrub; do systemctl is-active --quiet "vmbackup-$t.timer" && printf '%s ' "$t"; done)
+  dispatch      $dispatch_line
+  system scan   ${syscan_line:-unknown}
+  address       ${agent_ip:-unknown}
+
+At the appliance, add this site to /etc/vmbackup/config.yaml, then fetch a report
+and (to be able to send it work) point dispatch at the matching private key:
+
+  sites:
+    $SITE:
+      host: "${agent_ip:-<this agent>}"
+      user: "$AGENT_USER"
+      dispatch_id_file: "/etc/vmbackup/dispatch.key"
+
+Then seal it from the appliance (Hardening 4e): the administrators take over, root
+gets a sealed break-glass password, updates arrive signed, and $AGENT_USER loses its
+sudo and the build key:
+
+  LOGIN_KEY=<the build key> deploy/admins/seal-machine.sh --agent $SITE ${agent_ip:-<this agent>} $AGENT_USER
+
+EOF
+if [[ "$HYPERVISOR" != "libvirt" ]] && has hv_next_steps; then
+  hv_next_steps
+else
+  cat <<'EOF'
+Then put its VMs on a schedule on the manager (Schedules), and back one up by
+hand there before trusting it.
+EOF
+fi

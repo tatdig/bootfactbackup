@@ -1,0 +1,56 @@
+# The Docker agent's settings for each project (Compose project, or a container
+# on its own). install-agent.sh puts this under `docker:` in
+# /etc/vmbackup/site.yaml the first time, or again with --reseed-projects; after
+# that, edit site.yaml on the agent: a re-install or an update keeps it.
+#
+# Which projects are backed up, and when, is set on the manager (Schedules).
+# This file says how. With nothing here a project is backed up crash-consistent:
+# its volumes and bind mounts are read while it runs, as if the power had been
+# pulled mid-read. A database usually wants a dump; a busy writer, a pause.
+#
+#   mode: dump    run each dump inside its container (docker exec ... sh -c COMMAND),
+#                 keep its output in the backup, then archive the data as usual
+#   mode: pause   docker pause the project's containers while their data is read
+#   mode: stop    docker stop them while their data is read, then start them again
+#   exclude:      volumes not to archive (logs, caches)
+#   keep:         backups kept for this project (default: the top-level keep)
+#
+# A dump names its container by Compose service (stable across recreations) or
+# by container name, and may run as a user inside it. Examples:
+#
+#   projects:
+#     myapp:                    # a stack with PostgreSQL
+#       mode: dump
+#       dumps:
+#         - service: db
+#           command: 'exec pg_dumpall -U "${POSTGRES_USER:-postgres}"'
+#           file: all-databases.sql
+#     wiki:                     # a stack with MariaDB or MySQL
+#       mode: dump
+#       dumps:
+#         - service: mariadb
+#           command: 'exec "$(command -v mariadb-dump || command -v mysqldump)" --all-databases --single-transaction -uroot -p"${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"'
+#           file: all-databases.sql
+#     registry:
+#       mode: pause
+#       exclude: [registry_cache]
+#
+# The restore check proves a backup by starting it isolated and asking each
+# container's health check; a container without one is skipped. A check for the
+# restore check alone (the compose service, or the container's name):
+#
+#     myapp:
+#       check:
+#         db: "pg_isready -U postgres"     # a command run inside it
+#         web: "http://:8080/health"       # fetched on the isolated network
+keep: 2
+projects: {}
+
+# The host's own files a rebuild needs and no project carries: Compose files and
+# build contexts outside the projects' volumes, the Docker daemon's settings. The
+# agent lists them as one more item, `host-files`, which the manager schedules
+# like a project. Globs allowed; nothing is listed until you add a path.
+host:
+  paths: []
+#   - /etc/docker
+#   - /opt/stacks/*

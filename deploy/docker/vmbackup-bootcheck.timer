@@ -1,0 +1,23 @@
+[Unit]
+Description=vmbackup docker agent: restore-check each project's newest backup
+Documentation=file:/opt/vmbackup/README.md
+
+[Timer]
+OnBootSec=10min
+# Also from the timer's own start: enabled again without a reboot (an agent
+# reinstalled or updated), it had nothing to count from and never fired again -
+# the Docker agent claimed no job for a day and a half (2026-10-31).
+OnActiveSec=10min
+# A short tick with expensive work behind a gate, rather than a long tick with
+# a race: --if-needed means a tick costs one scan when every image is already
+# proved, so the frequency is about how quickly a *new* image is checked, and an
+# idle or unchanged VM costs nothing however often this fires. Ten minutes after
+# boot so a runner that just came up lets the intake settle first.
+OnUnitActiveSec=30min
+Persistent=true
+# Not for this deployment's sake — one runner, one host — but so that a fleet
+# pointed at the same times does not convert and boot in lockstep.
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

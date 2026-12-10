@@ -1,0 +1,93 @@
+#!/bin/bash
+# Apply one agent bundle that the update key delivered (vmbackup-agent-update-forced).
+# Run as root through sudo, with exactly one argument: a bundle file under
+# /var/lib/vmbackup/updates. It is copied to a root-only directory first, so the
+# account that delivered it cannot change it while it is checked or installed;
+# its SHA256SUMS must carry the manager's signature and every file must match it.
+# Four kinds of bundle, told apart by their one top directory:
+#   docker-agent   (deploy/docker/build-bundle.sh): install-agent.sh runs with the
+#                  settings this agent was installed with (/etc/vmbackup/docker-agent.args,
+#                  written by install-agent.sh) - never --reseed-projects
+#   agent-update   (deploy/agent/build-agent-update.sh, the VM agents; Hardening 4b):
+#                  its install.sh runs
+#   desk-update    (deploy/restore-workstation/build-desk-update.sh, an Operator
+#                  Desktop VM): its install.sh installs the desk again with the
+#                  options it was installed with
+#   desk-remote    (deploy/docker/build-desk-remote-bundle.sh, a desk on a Docker
+#                  host whose manager runs elsewhere): its install.sh builds the
+#                  desk again with add-desk.sh --remote's saved options
+# None of them is applied unsigned. Logged to the journal and /var/log/vmbackup/updates.log.
+set -euo pipefail
+LOG=/var/log/vmbackup/updates.log
+mkdir -p /var/log/vmbackup
+# To the caller (the manager reads it), the log file and the journal.
+exec > >(tee -a "$LOG" >(logger -t vmbackup-agent-update)) 2>&1
+echo "== $(date -u +%FT%TZ) update requested by ${SUDO_USER:-?}"
+
+[ $# -eq 1 ] || { echo "refused: one bundle path expected"; exit 2; }
+# The path as given must be a plain file (not a link), and it must resolve to a
+# file directly in the updates directory with exactly the name the forced command
+# gives (bundle-<UTC stamp>-<8 hex>.tgz): a glob would also take ".../bundle-/../x".
+[ -f "$1" ] && [ ! -L "$1" ] || { echo "refused: $1 is not a regular file"; exit 2; }
+real=$(realpath -e -- "$1") || { echo "refused: $1 does not resolve"; exit 2; }
+[ "$(dirname -- "$real")" = /var/lib/vmbackup/updates ] || { echo "refused: $1 is not in the updates directory"; exit 2; }
+[[ "$(basename -- "$real")" =~ ^bundle-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.tgz$ ]] || { echo "refused: $1 is not a delivered bundle"; exit 2; }
+set -- "$real"
+
+WORK=$(mktemp -d /root/vmbackup-update.XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+cp --no-preserve=ownership "$1" "$WORK/bundle.tgz"
+rm -f "$1"
+echo "bundle sha256 $(sha256sum "$WORK/bundle.tgz" | cut -c1-16)"
+mkdir "$WORK/x"
+# Unpacked as root *before* its signature can be checked (the signature covers the
+# SHA256SUMS inside it), so the archive is read first and refused unless every
+# member is a plain file or folder with a name that stays inside: no link, no
+# device, no absolute path, no '..' (review 2026-10-27). GNU tar's own guards are
+# then a second line, not the only one.
+listing=$(tar -tzvf "$WORK/bundle.tgz" 2>/dev/null) || { echo "refused: not a readable bundle"; exit 2; }
+if printf '%s\n' "$listing" | cut -c1 | grep -qv '^[-d]$'; then
+    echo "refused: the bundle holds something other than plain files and folders"; exit 2
+fi
+if tar -tzf "$WORK/bundle.tgz" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+    echo "refused: a name in the bundle leaves its folder"; exit 2
+fi
+tar -xzf "$WORK/bundle.tgz" -C "$WORK/x" --no-same-owner --no-same-permissions
+top=$(ls -A "$WORK/x")
+case "$top" in
+    docker-agent) INSTALLER=install-agent.sh
+        ARGS=/etc/vmbackup/docker-agent.args
+        [ -f "$ARGS" ] || { echo "refused: $ARGS is missing; run install-agent.sh by hand once"; exit 2; } ;;
+    agent-update|desk-update|desk-remote) INSTALLER=install.sh ;;
+    *) echo "refused: not an agent bundle"; exit 2 ;;
+esac
+B=$WORK/x/$top
+[ -d "$B" ] && [ ! -L "$B" ] && [ -f "$B/SHA256SUMS" ] && [ -f "$B/$INSTALLER" ] \
+    || { echo "refused: not an agent bundle"; exit 2; }
+# Signed by the manager (review item 6): SHA256SUMS travels in the bundle it
+# checks, so on its own it proves no tampering - its signature does. The key is
+# pinned root-owned by install-agent.sh. No pin, nothing runs, the agent's own
+# bundle included: it would install as root and pin whatever key it carries, so
+# whoever can deliver over the update key could make the agent theirs for good
+# (ultrareview 2026-12-03). An agent without the pin is updated by hand once.
+SIGNERS=/etc/vmbackup/update-allowed-signers
+[ -f "$SIGNERS" ] || { echo "refused: $SIGNERS is missing, so no bundle can be checked for its signer: run install-agent.sh by hand once, from a bundle the manager built with its update-signing key"; exit 2; }
+[ -f "$B/SHA256SUMS.sig" ] || { echo "refused: the bundle is not signed"; exit 2; }
+ssh-keygen -Y verify -f "$SIGNERS" -I bootfact-update -n bootfact-update \
+    -s "$B/SHA256SUMS.sig" < "$B/SHA256SUMS" >/dev/null 2>&1 \
+    || { echo "refused: the signature does not verify against $SIGNERS"; exit 2; }
+echo "signature verified"
+# Every file in the bundle must be listed and match: nothing extra runs.
+( cd "$B" && sha256sum --quiet -c SHA256SUMS ) || { echo "refused: checksums do not match"; exit 2; }
+listed=$(cd "$B" && cut -d' ' -f3- SHA256SUMS | sed 's#^\./##' | sort)
+present=$(cd "$B" && find . -type f ! -name SHA256SUMS ! -name SHA256SUMS.sig | sed 's#^\./##' | sort)
+[ "$listed" = "$present" ] || { echo "refused: files in the bundle that SHA256SUMS does not list"; exit 2; }
+chmod 755 "$B/$INSTALLER"
+if [ "$top" = docker-agent ]; then
+    mapfile -t settings < <(grep -v '^#' "$ARGS" | tr ' ' '\n' | grep -v '^$' | grep -v -- '--reseed-projects')
+    echo "installing with: ${settings[*]}"
+    "$B/install-agent.sh" "${settings[@]}"
+else
+    "$B/install.sh"
+fi
+echo "== $(date -u +%FT%TZ) update applied"

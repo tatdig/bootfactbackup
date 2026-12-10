@@ -1,0 +1,37 @@
+[Unit]
+Description=vmbackup: collect results from agents with a job in flight
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+
+# Every minute, and only from an agent holding a job this manager sent that is
+# not settled yet: its result is what somebody is looking at the Jobs page for.
+# Without it a job that took a minute read "accepted" for up to 15 more, until
+# the site round (vmbackup-sites.timer) came by (the KVM walk-through,
+# 2026-10-23). That round still collects from every site; this only comes sooner.
+# Quiet when there is nothing new, and an agent it cannot reach does not fail
+# it: the site round reports that.
+User=root
+Group=root
+
+Environment=VMBACKUP_CONFIG=/etc/vmbackup/config.yaml
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/opt/vmbackup-venv/bin/vmbackup dispatch --collect --active
+TimeoutStartSec=120
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# Read-only, not hidden: ssh must read the key and known_hosts under /root.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/vmbackup /var/log/vmbackup

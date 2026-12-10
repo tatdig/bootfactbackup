@@ -1,0 +1,19 @@
+[Unit]
+Description=Claim dispatched jobs every minute
+Documentation=file:/opt/vmbackup/README.md
+
+[Timer]
+OnBootSec=2min
+# Also from the timer's own start: enabled again without a reboot (an agent
+# reinstalled or updated), it had nothing to count from and never fired again -
+# the Docker agent claimed no job for a day and a half (2026-10-31).
+OnActiveSec=2min
+# A minute is how long a dispatched job waits before it starts, and the tick is
+# free when the queue is empty. The manager decides *when* work exists; this only
+# decides how quickly the agent notices.
+OnUnitActiveSec=1min
+Persistent=true
+RandomizedDelaySec=10
+
+[Install]
+WantedBy=timers.target

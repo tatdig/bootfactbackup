@@ -1,0 +1,45 @@
+# The Operator Desktop on a Docker host whose manager runs elsewhere (docs/DOCKER.md,
+# section 4; written as compose.yaml in its own folder by deploy/docker/add-desk.sh
+# --remote). The same desk as compose.desk.yaml - Docker's defaults and nothing
+# added, the agent's repository read-only, its own volumes - in a project of its
+# own: there is no manager beside it, so its SSH port is where both the manager and
+# the operators' tunnel keys reach it, each key accepted from its own addresses.
+name: bootfact-desk
+services:
+  desk:
+    # Its own image name: a local desk's images are upgrade.sh's to keep or remove.
+    image: bootfact-desk-remote:${BOOTFACT_DESK_IMAGE:-local}
+    restart: unless-stopped
+    # Bootfact's own: the Docker agent never offers it as a project.
+    labels: { vmbackup.role: desk }
+    # desk-supervise.py runs vmbackup-release (open backups closed, a scan stopped;
+    # up to 120 s), then stops its services (15 s each): not Docker's 10 s.
+    stop_grace_period: 190s
+    hostname: bootfact-desk
+    environment:
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${BOOTFACT_DESK_SSH_PORT:-2222}:22"
+    volumes:
+      - ./desk:/etc/bootfact-desk:ro
+      - ${BOOTFACT_DESK_REPO:?add-desk.sh sets it}:/mnt/repo/${BOOTFACT_DESK_SITE:?add-desk.sh sets it}:ro
+      - desk-scratch:/srv/scratch
+      - desk-offsite:/srv/scratch/offsite
+      - desk-offsite:/mnt/repo/offsite:ro
+      - desk-browse:/mnt/browse
+      - desk-work:/run/vmbackup-scan
+      - desk-scans:/var/lib/vmbackup-scan
+      - desk-ssh:/etc/ssh
+      - desk-access:/etc/vmbackup-desk
+      - desk-clamav:/var/lib/clamav
+      - desk-home:/home/desk
+volumes:
+  desk-scratch: {}
+  desk-offsite: {}
+  desk-browse: {}
+  desk-work: {}
+  desk-scans: {}
+  desk-ssh: {}
+  desk-access: {}
+  desk-clamav: {}
+  desk-home: {}

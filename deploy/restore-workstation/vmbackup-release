@@ -1,0 +1,19 @@
+#!/bin/bash
+# Release everything the restore workstation holds open on the repositories:
+# running scans, the recovery share, every backup opened by vmbackup-browse.
+#
+# Run by vmbackup-release.service at shutdown, which is ordered after
+# remote-fs.target: stopped first, it lets go before the NAS shares are
+# unmounted and the network goes. Without it a shutdown with a backup open hangs
+# on "nfs: server ... not responding" (ACME-RESTORE, 2026-10-08).
+set -u
+pkill -TERM -x clamscan 2>/dev/null || true
+/usr/local/bin/vmbackup-recovery stop >/dev/null 2>&1 || true
+for dir in /mnt/browse/* /run/vmbackup-scan/*; do
+    [ -d "$dir" ] || continue
+    /usr/local/bin/vmbackup-browse close "$dir" >/dev/null 2>&1 || true
+done
+# Whatever is still mounted from a backup (a close that could not finish): lazily.
+findmnt -rn -o TARGET | grep -E '^/(mnt/browse|run/vmbackup-scan|run/vmbackup-recovery)/' | sort -r \
+    | while read -r target; do umount -l "$target" 2>/dev/null || fusermount -uz "$target" 2>/dev/null || true; done
+exit 0

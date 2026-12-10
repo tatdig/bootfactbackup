@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly: the manager sees freshclam's state between the nightly scans
+
+[Timer]
+OnBootSec=5min
+OnCalendar=hourly
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

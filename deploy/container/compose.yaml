@@ -1,0 +1,80 @@
+# The Bootfact manager on a Docker host (docs/DOCKER.md). Written beside the
+# unpacked release by deploy/container/install.sh, which also makes the two
+# secrets and builds the image; started with `docker compose up -d`.
+#
+# The network has a fixed subnet so the manager's address is known: the Docker
+# agent on this host accepts the manager's keys from that address only
+# (install-agent.sh --manager-from).
+name: bootfact
+services:
+  manager:
+    # The release and the day its OS packages were taken (install.sh, upgrade.sh).
+    image: bootfact-manager:${BOOTFACT_IMAGE:-local}
+    restart: unless-stopped
+    # Bootfact's own: the Docker agent never offers it as a project (backup.sh copies it).
+    labels: { vmbackup.role: manager }
+    # supervise.py stops the web tier (15 s each), then gives the API 60 s to end
+    # the job in hand: Docker's 10 s before SIGKILL would cut it short.
+    stop_grace_period: 100s
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-UTC}
+      BOOTFACT_HOSTNAME: ${BOOTFACT_HOSTNAME:-bootfact}
+    ports:
+      - "${BOOTFACT_HTTPS_PORT:-8443}:443"
+    secrets:
+      - web-db.pass
+    volumes:
+      - config:/etc/vmbackup
+      - state:/var/lib/vmbackup
+      - logs:/var/log/vmbackup
+      # ClamAV's signatures (vmbackup.signatures): kept across upgrades, never
+      # backed up (fetched again in minutes).
+      - clamav:/var/lib/clamav
+    networks:
+      bootfact:
+        ipv4_address: ${BOOTFACT_MANAGER_IP:-172.30.77.2}
+  db:
+    image: docker.io/library/mariadb:11.4
+    restart: unless-stopped
+    labels: { vmbackup.role: manager-database }
+    environment:
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db-root.pass
+      TZ: ${TZ:-UTC}
+    secrets:
+      - db-root.pass
+      - web-db.pass
+    volumes:
+      - db:/var/lib/mysql
+      - ./bootfact/deploy/container/db-init.sh:/docker-entrypoint-initdb.d/10-bootfact.sh:ro
+      - ./bootfact/deploy/sql/schema.sql:/bootfact/schema.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks:
+      bootfact: {}
+secrets:
+  db-root.pass:
+    file: ./secrets/db-root.pass
+  web-db.pass:
+    file: ./secrets/web-db.pass
+volumes:
+  config: {}
+  state: {}
+  logs: {}
+  clamav: {}
+  db: {}
+networks:
+  bootfact:
+    ipam:
+      config:
+        - subnet: ${BOOTFACT_SUBNET:-172.30.77.0/24}
+          gateway: ${BOOTFACT_GATEWAY:-172.30.77.1}
+          # Addresses handed out on their own come from the upper half only: the
+          # database, started first, took .2 - the manager's fixed address - and the
+          # manager could not start (found on the first real Docker host, 2026-10-31).
+          ip_range: ${BOOTFACT_DYNAMIC_RANGE:-172.30.77.128/25}

@@ -1,0 +1,8 @@
+# Bootfact Backup restore desk: what the desk account may run as root, and nothing
+# else once its blanket sudo is gone. Each program re-runs itself
+# through sudo by its own path; each confines what it opens, mounts and shares
+# (backups from /mnt/repo, opened under /mnt/browse; offsite fetches only into
+# /srv/scratch/offsite, for this desk's sites), and vmbackup-scan's
+# allow-list exchange refuses to run through sudo (it is the manager's, as root).
+# Installed as /etc/sudoers.d/50-vmbackup-desk (0440), checked with visudo -cf.
+admin ALL=(root) NOPASSWD: /usr/local/bin/vmbackup-browse, /usr/local/bin/vmbackup-scan, /usr/local/bin/vmbackup-offsite

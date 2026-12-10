@@ -1,0 +1,17 @@
+[Unit]
+Description=Run the vmbackup Hyper-V site intake every 15 minutes
+Documentation=file:/opt/vmbackup/README.md
+
+[Timer]
+OnBootSec=5min
+# Also from the timer's own start: enabled again without a reboot (an agent
+# reinstalled or updated), it had nothing to count from and never fired again -
+# the Docker agent claimed no job for a day and a half (2026-10-31).
+OnActiveSec=5min
+OnUnitActiveSec=15min
+# A host that was off, or a NAS that was unreachable, must not turn into a
+# missed capture: the pushed files are still there and are picked up next run.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

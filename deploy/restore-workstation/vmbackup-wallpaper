@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Draw the Bootfact Operator Desktop's wallpaper: Bootfact's mark, its idea, and this desktop's job.
+
+    vmbackup-wallpaper [--out PATH] [--size WxH] [--no-apply]
+
+Run at every login by vmbackup-desktop-setup. Everything is drawn here, at the
+screen's own size: no picture file, nothing to license, sharp at any resolution.
+
+* the background is the mark itself - a disk platter's rings, huge and faint,
+  rising from the lower left, with the dashed boundary of its site around them;
+* a faint block diagram of how Bootfact works: inside the site's boundary the
+  machines, the site agent, the site repository and this desk (read-only);
+  outside it the manager, which only sends jobs and receives reports;
+* a panel with the mark, the wordmark and what this desk is for.
+
+It names no machine (a screenshot identifies the product, not the site) and
+shows no status it does not know. The kinds of backup listed are the
+repositories this desk actually mounts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPOS = Path("/mnt/repo")
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+BG = (6, 11, 8)
+GREEN = (120, 230, 120)
+DIM = (90, 160, 95)
+GREY = (175, 185, 175)
+REPO_KINDS = {"hyv": "Hyper-V VMs", "pve": "Proxmox VMs", "baremetal": "physical computers",
+              "vmware": "vSphere VMs", "docker": "containers"}
+
+
+def site_kinds() -> list:
+    repos = sorted(p.name for p in REPOS.iterdir() if p.is_dir()) if REPOS.is_dir() else []
+    return [REPO_KINDS.get(r, r) for r in repos]
+
+
+# --------------------------------------------------------------------------- the mark
+
+
+def desk_jobs(recovery: bool) -> list:
+    """What the Bootfact Backup Tool does here: whole-computer recovery only where
+    its menu offers it (vmbackup-recovery installed; not on a KVM or Docker desk)."""
+    if recovery:
+        return ["Bootfact Backup Tool (desktop icon): browse files,",
+                "  prepare computer recovery, scan for malware."]
+    return ["Bootfact Backup Tool (desktop icon): browse files,", "  scan for malware."]
+
+
+def mark(size: int, color=GREEN, background=BG):
+    """Bootfact's mark: a disk platter inside the dashed boundary of its site."""
+    from PIL import Image, ImageDraw  # noqa: PLC0415
+
+    ss = 4
+    s = size * ss
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    rgba = color + (255,)
+    small = size < 24
+    w = max(2, int(s * (0.07 if small else 0.06)))
+    m = int(s * 0.06)
+    dashes = 6 if small else 8                      # few and thick: they survive at 32 px
+    step = 360 / dashes
+    for i in range(dashes):
+        start = i * step + step * 0.18
+        d.arc((m, m, s - m, s - m), start, start + step * 0.62, fill=rgba, width=w)
+    c, r = s / 2, s * (0.29 if not small else 0.27)
+    d.ellipse((c - r, c - r, c + r, c + r), fill=rgba)
+    for k in ((0.6,) if small else (0.74, 0.5)):
+        rr = r * k
+        d.ellipse((c - rr, c - rr, c + rr, c + rr), outline=background + (255,), width=max(1, int(s * 0.03)))
+    hub = r * 0.2
+    d.ellipse((c - hub, c - hub, c + hub, c + hub), fill=background + (255,))
+    return img.resize((size, size), Image.LANCZOS)
+
+
+# --------------------------------------------------------------------------- the picture
+
+
+def render(out: Path, kinds: list, size=(1920, 1080), recovery: bool = False) -> None:
+    from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415 - python3-pil
+
+    width, height = size
+    u = width / 1920                                 # everything scales with the screen
+    # RGB underneath, RGBA pen: translucent strokes blend (on an RGBA image they would
+    # overwrite at full strength).
+    img = Image.new("RGB", size, BG)
+    d = ImageDraw.Draw(img, "RGBA")
+
+    # 1. The platter: faint rings from the lower left, and its site's dashed boundary.
+    cx, cy = 0.02 * width, 1.0 * height
+    for k, r in enumerate(range(int(200 * u), int(880 * u), max(8, int(34 * u)))):
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=GREEN + (max(16, 46 - k),), width=max(1, int(2 * u)))
+    hub = 90 * u
+    d.ellipse((cx - hub, cy - hub, cx + hub, cy + hub), fill=GREEN + (22,))
+    # its site's boundary, dashed like the mark's: a quarter circle around the platter
+    boundary = 960 * u
+    for i in range(14):
+        start = 270 + i * 6.6
+        d.arc((cx - boundary, cy - boundary, cx + boundary, cy + boundary), start, start + 3.6,
+              fill=GREEN + (70,), width=max(2, int(7 * u)))
+
+    # 2. The block diagram, upper right: the site boundary, what is inside, the manager outside.
+    f = ImageFont.truetype(FONT, max(10, int(17 * u)))
+    fb = ImageFont.truetype(FONT_BOLD, max(10, int(17 * u)))
+    line = GREEN + (95,)
+    text = GREEN + (130,)
+
+    def box(x, y, w, h, title, sub=""):
+        d.rounded_rectangle((x, y, x + w, y + h), radius=int(8 * u), outline=line, width=max(1, int(2 * u)),
+                            fill=BG + (150,))
+        d.text((x + w / 2, y + h / 2 - (10 * u if sub else 0)), title, font=fb, fill=text, anchor="mm")
+        if sub:
+            d.text((x + w / 2, y + h / 2 + 13 * u), sub, font=f, fill=GREEN + (95,), anchor="mm")
+        return (x, y, w, h)
+
+    def arrow(a, b, label="", dashed=False):
+        (x1, y1), (x2, y2) = a, b
+        if dashed:
+            n = max(1, int(((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 / (12 * u)))
+            for i in range(0, n, 2):
+                p, q = i / n, min(1, (i + 1) / n)
+                d.line((x1 + (x2 - x1) * p, y1 + (y2 - y1) * p, x1 + (x2 - x1) * q, y1 + (y2 - y1) * q),
+                       fill=line, width=max(1, int(2 * u)))
+        else:
+            d.line((x1, y1, x2, y2), fill=line, width=max(1, int(2 * u)))
+        # arrow head
+        import math  # noqa: PLC0415
+        ang = math.atan2(y2 - y1, x2 - x1)
+        hl = 11 * u
+        for side in (2.6, -2.6):
+            d.line((x2, y2, x2 + hl * math.cos(ang + side), y2 + hl * math.sin(ang + side)), fill=line,
+                   width=max(1, int(2 * u)))
+        if label:
+            d.text(((x1 + x2) / 2, (y1 + y2) / 2 - 14 * u), label, font=f, fill=GREEN + (100,), anchor="mm")
+
+    ox, oy = 1010 * u, 70 * u
+    # the site boundary, dashed like the mark's
+    sx, sy, sw, sh = ox, oy + 150 * u, 840 * u, 420 * u
+    step = 18 * u
+    for edge in ((sx, sy, sx + sw, sy), (sx, sy + sh, sx + sw, sy + sh), (sx, sy, sx, sy + sh), (sx + sw, sy, sx + sw, sy + sh)):
+        x1, y1, x2, y2 = edge
+        length = max(abs(x2 - x1), abs(y2 - y1))
+        for t in range(0, int(length), int(step * 2)):
+            p, q = t / length, min(1, (t + step) / length)
+            d.line((x1 + (x2 - x1) * p, y1 + (y2 - y1) * p, x1 + (x2 - x1) * q, y1 + (y2 - y1) * q),
+                   fill=GREEN + (80,), width=max(2, int(3 * u)))
+    d.text((sx + 16 * u, sy + 18 * u), "SITE BOUNDARY - backups and restores stay inside", font=f,
+           fill=GREEN + (110,), anchor="lm")
+    machines = box(sx + 40 * u, sy + 70 * u, 220 * u, 74 * u, "MACHINES", "VMs, computers")
+    agent = box(sx + 330 * u, sy + 70 * u, 200 * u, 74 * u, "SITE AGENT", "capture, verify")
+    repo = box(sx + 600 * u, sy + 70 * u, 200 * u, 74 * u, "REPOSITORY", "this site's NAS")
+    desk = box(sx + 600 * u, sy + 270 * u, 200 * u, 74 * u, "OPERATOR DESKTOP", "read-only")
+    boot = box(sx + 330 * u, sy + 270 * u, 200 * u, 74 * u, "BOOT CHECK", "proven to boot")
+    manager = box(sx + 330 * u, oy, 200 * u, 74 * u, "MANAGER", "schedules, alarms")
+
+    def mid(b, side):
+        x, y, w, h = b
+        return {"l": (x, y + h / 2), "r": (x + w, y + h / 2), "t": (x + w / 2, y), "b": (x + w / 2, y + h)}[side]
+
+    arrow(mid(machines, "r"), mid(agent, "l"))
+    arrow(mid(agent, "r"), mid(repo, "l"))
+    arrow(mid(repo, "b"), mid(desk, "t"), "reads")
+    arrow(mid(agent, "b"), mid(boot, "t"))
+    arrow(mid(manager, "b"), mid(agent, "t"), "jobs / reports", dashed=True)
+
+    # 3. The panel: the mark, the wordmark, and what this desk is for. No hostname.
+    panel = (width - 860 * u, height - 380 * u, width - 60 * u, height - 70 * u)
+    d.rounded_rectangle(panel, radius=int(14 * u), fill=(4, 10, 6, 215), outline=(70, 140, 75, 170),
+                        width=max(1, int(2 * u)))
+    logo = mark(int(72 * u))
+    img.paste(logo, (int(panel[0] + 30 * u), int(panel[1] + 28 * u)), logo)
+    big = ImageFont.truetype(FONT_BOLD, int(36 * u))
+    small = ImageFont.truetype(FONT, int(19 * u))
+    x = panel[0] + 120 * u
+    d.text((x, panel[1] + 36 * u), "BOOTFACT BACKUP", font=big, fill=GREEN)
+    d.text((x, panel[1] + 80 * u), "OPERATOR DESKTOP", font=ImageFont.truetype(FONT, int(22 * u)), fill=DIM)
+    y = panel[1] + 136 * u
+    x = panel[0] + 34 * u
+    seen = ", ".join(kinds) if kinds else "no repository mounted"
+    for line_text, colour in ((f"Backups of: {seen}", GREY), ("Every backup opens READ-ONLY here.", GREY),
+                              *((job, DIM) for job in desk_jobs(recovery)),
+                              ("Copies go to /srv/scratch/restored.", DIM)):
+        d.text((x, y), line_text, font=small, fill=colour)
+        y += 30 * u
+
+    # 4. A whisper of scanlines.
+    for yy in range(0, height, max(2, int(3 * u))):
+        d.line((0, yy, width, yy), fill=(0, 0, 0, 38))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out, quality=92)
+
+
+def screen_size() -> tuple:
+    try:
+        out = subprocess.run(["xdpyinfo"], capture_output=True, text=True, timeout=5).stdout
+        match = re.search(r"dimensions:\s+(\d+)x(\d+)", out)
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return 1920, 1080
+
+
+def apply(path: Path) -> None:
+    """Set it on every monitor and workspace Xfce knows, zoomed to fill."""
+    listed = subprocess.run(["xfconf-query", "-c", "xfce4-desktop", "-l"], capture_output=True, text=True)
+    keys = [k for k in listed.stdout.split() if k.endswith("/last-image")]
+    if not keys:
+        keys = [f"/backdrop/screen0/monitor{m}/workspace0/last-image" for m in ("rdp0", "0", "Virtual-1")]
+    for key in keys:
+        subprocess.run(["xfconf-query", "-c", "xfce4-desktop", "-p", key, "--create", "-t", "string",
+                        "-s", str(path)], capture_output=True)
+        subprocess.run(["xfconf-query", "-c", "xfce4-desktop", "-p", key.replace("last-image", "image-style"),
+                        "--create", "-t", "int", "-s", "5"], capture_output=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--out", default=str(Path.home() / ".cache" / "vmbackup" / "wallpaper.jpg"))
+    parser.add_argument("--size", default="")
+    parser.add_argument("--no-apply", action="store_true")
+    args = parser.parse_args()
+    out = Path(args.out)
+    try:
+        size = tuple(int(v) for v in args.size.split("x")) if args.size else \
+            (screen_size() if os.environ.get("DISPLAY") else (1920, 1080))
+        render(out, site_kinds(), size, recovery=shutil.which("vmbackup-recovery") is not None)
+    except Exception as exc:  # noqa: BLE001 - a wallpaper must never break a login
+        print(f"vmbackup-wallpaper: {exc}", file=sys.stderr)
+        return 0
+    if not args.no_apply and os.environ.get("DISPLAY"):
+        apply(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

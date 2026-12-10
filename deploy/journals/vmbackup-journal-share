@@ -1,0 +1,30 @@
+#!/bin/bash
+# The manager's journal key's one command (vmbackup.journals; Hardening 4, step 4a).
+# Installed as /usr/local/bin/vmbackup-journal-share and named in the agent account's
+# authorized_keys as command="...", from the manager's address only:
+#
+#   list         every archived journal file: "<machine-id>/<file> <bytes> <mtime>"
+#   cat FILE     one archived file, as listed, to stdout
+#
+# Runs as the agent account, which reads the journal through the systemd-journal
+# group - no sudo. Only rotated files (name@...journal) are offered; FILE must be
+# exactly such a name, so nothing else on the machine is readable with this key.
+set -euo pipefail
+JOURNAL=/var/log/journal
+read -r verb arg extra <<<"${SSH_ORIGINAL_COMMAND:-}" || true
+case "${verb:-}" in
+  list)
+    [ -z "${arg:-}" ] || { echo "list takes no argument" >&2; exit 2; }
+    exec find "$JOURNAL" -mindepth 2 -maxdepth 2 -name '*@*.journal' -printf '%P %s %T@\n'
+    ;;
+  cat)
+    [ -z "${extra:-}" ] || { echo "cat takes one file" >&2; exit 2; }
+    [[ "${arg:-}" =~ ^[0-9a-f]{32}/[A-Za-z0-9._-]+@[A-Za-z0-9._:-]+\.journal$ ]] \
+      || { echo "not an archived journal file: ${arg:-}" >&2; exit 2; }
+    exec cat -- "$JOURNAL/$arg"
+    ;;
+  *)
+    echo "this key lists and copies archived journal files: list | cat FILE" >&2
+    exit 2
+    ;;
+esac

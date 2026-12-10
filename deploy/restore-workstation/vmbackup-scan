@@ -1,0 +1,1887 @@
+#!/usr/bin/env python3
+"""Scan stored backups for malware with ClamAV, read-only, on the restore workstation.
+
+    vmbackup-scan scan RUN [--version N] [--json]   one backup (a run directory, or a
+                                                    machine's name for its newest)
+    vmbackup-scan newest [--json]                   the newest backup of every machine
+                                                    that has no verdict yet (the timer)
+    vmbackup-scan list [--json]                     the verdicts kept here
+
+A backup is opened exactly as `vmbackup-browse open` opens it — read-only at every
+layer, a chain served whole, a Windows computer's volumes, a Linux computer's
+archives — scanned with clamscan, and closed again. The verdict (clean, infected
+with the names found, or incomplete) is kept HERE, in
+/var/lib/vmbackup-scan/<machine>/<run>.json: this workstation sees the repository
+read-only, so it never writes beside a backup (the project's design notes, G4).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+VERDICTS = Path("/var/lib/vmbackup-scan")
+#: Where the repositories are mounted (autofs, then NFS), and the kernel's mount table.
+REPO_ROOT = Path("/mnt/repo")
+MOUNTS = Path("/proc/self/mounts")
+#: What the manager fetches (vmbackup.desks): every verdict, with the repository
+#: mount it came from, so the manager can tell whose site it is.
+SUMMARY = VERDICTS / "summary.json"
+#: When the manager says this desk may scan (its sites' backup windows), as it last
+#: said it; and what the nightly run last did. See cmd_nightly.
+SCAN_WINDOW = VERDICTS / "window.json"
+NIGHTLY = VERDICTS / "nightly.json"
+#: The fixed time, the desk's own clock, when the manager sets no window.
+FIXED_SCAN = (9, 30)
+#: A window the manager last said longer ago than this is carried forward by days.
+WINDOW_FRESH_SECONDS = 26 * 3600
+WORK = Path("/run/vmbackup-scan")
+#: The kinds of run that are archives: a Linux computer's filesystems, a Docker
+#: project's definition, volumes, binds, dumps and images.
+ARCHIVE_KINDS = ("linux", "archive")
+LOCK = Path("/run/vmbackup-scan.lock")
+#: The weekly scan of the desk's own system (deploy/clamav), reported in the summary.
+SYSCAN = Path("/usr/local/sbin/vmbackup-syscan")
+# Large files are scanned up to these limits (ClamAV's defaults are 100M/400M);
+# what is cut short is counted by clamscan, not skipped silently.
+LIMITS = ["--max-filesize=400M", "--max-scansize=1000M",
+          # No phishing *URL heuristics*: in a mail store they flag ordinary mail -
+          # mail01, 2026-10-14: 67 of 72 findings were
+          # Heuristics.Phishing.Email.SpoofedDomain on archived and sent mail (a
+          # tracking link shown as americanexpress.com). Phishing *signatures* and
+          # every malware signature stay on. clamd.conf: PhishingScanURLs false.
+          "--phishing-scan-urls=no"]
+
+# clamd, when installed, scans instead of clamscan (deploy-workstation sets the same
+# limits in clamd.conf). It loads the signatures once per batch instead of once per
+# backup, scans on every core (clamscan uses one), and keeps a cache of the files it
+# found clean, by their hash: a file met again - the same system file in ten
+# machines, or in a full scan after a changes-only one - is not matched again. The
+# cache belongs to the loaded signatures: when freshclam brings new ones, clamd
+# reloads and starts with an empty cache, so a cached "clean" always means clean
+# under the signatures in use. It is started for a batch and stopped after it (it
+# holds about 1.5 GB), unless it was already running.
+CLAMD_UNIT = "clamav-daemon.service"
+# Required by the service; stopped with it, or a connection would start clamd again.
+CLAMD_SOCKET = "clamav-daemon.socket"
+CLAMD_WAIT = "120:1"              # clamdscan --ping: tries and interval while it loads
+ENGINE = {"name": "clamscan"}
+
+
+def die(message: str) -> None:
+    print(f"vmbackup-scan: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def browse(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["vmbackup-browse", *args], capture_output=True, text=True)
+
+
+def runs() -> List[Dict[str, Any]]:
+    listing = browse("list", "--json")
+    if listing.returncode != 0:
+        die(f"cannot list the backups: {listing.stderr.strip()[-300:]}")
+    return json.loads(listing.stdout or "[]")
+
+
+def verdict_path(run: str, version: str = "") -> Path:
+    run_path = Path(run)
+    return VERDICTS / run_path.parent.name / f"{run_path.name}{'-v' + version if version else ''}.json"
+
+
+def signatures() -> str:
+    """'ClamAV 1.4.3/27789/Thu Oct  8 08:24:01 2026': engine, signature version and date."""
+    out = subprocess.run(["clamscan", "--version"], capture_output=True, text=True).stdout.strip()
+    return out or "unknown"
+
+
+def signatures_utc(version: str) -> str:
+    """The date of the loaded signatures, from 'ClamAV 1.5.4/28148/Fri Oct  9 02:25:40 2026'."""
+    try:
+        stamp = datetime.strptime(" ".join(version.split("/", 2)[2].split()), "%a %b %d %H:%M:%S %Y")
+    except (IndexError, ValueError):
+        return ""
+    # clamscan prints it in the desk's local time.
+    return stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def freshclam_state() -> Dict[str, Any]:
+    """Whether the signatures are kept up to date: the manager alarms on it (Zabbix).
+    ``source`` "manager": they come from the manager, and freshclam is off here."""
+    unit = "clamav-freshclam.service"
+    version = signatures()
+    return {"active": systemctl("is-active", unit).stdout.strip() or "unknown",
+            "enabled": systemctl("is-enabled", unit).stdout.strip() or "unknown",
+            "source": "manager" if FROM_MANAGER.exists() else "freshclam",
+            "signatures": version, "signatures_utc": signatures_utc(version)}
+
+
+# -- signatures from the manager ----------------------------------------------
+#
+# The manager may fetch ClamAV's signatures itself and send them here, so the desk
+# needs no way out to ClamAV's servers (vmbackup.signatures). They come on the
+# fetch key, as ``signatures NAME`` (its forced command hands the command asked
+# for over in SSH_ORIGINAL_COMMAND), one whole .cvd on stdin. ClamAV's signature
+# is what is trusted, not the manager: a file is installed only when it verifies
+# (sigtool), is the database it is sent as, and is newer than the one here. The
+# first one installed stops freshclam here for good (FROM_MANAGER).
+CLAMAV_DB = Path("/var/lib/clamav")
+FROM_MANAGER = VERDICTS / "signatures-from-manager"
+DATABASES = ("main", "daily", "bytecode")
+DATABASE_MAX_BYTES = 1024 ** 3
+SIGNATURES_LOCK = Path("/run/vmbackup-scan-signatures.lock")
+
+
+def header_version(path: Path) -> Optional[int]:
+    """The version in a .cvd/.cld header ('ClamAV-VDB:time:VERSION:...'), or None."""
+    try:
+        with open(path, "rb") as handle:
+            fields = handle.read(512).decode("ascii", "replace").split(":")
+    except OSError:
+        return None
+    if len(fields) < 3 or fields[0] != "ClamAV-VDB":
+        return None
+    try:
+        return int(fields[2])
+    except ValueError:
+        return None
+
+
+def databases(folder: Optional[Path] = None) -> Dict[str, int]:
+    """The version of each database here (a .cvd, or freshclam's patched .cld)."""
+    found = {}
+    for name in DATABASES:
+        versions = [v for v in (header_version((folder or CLAMAV_DB) / f"{name}.{kind}") for kind in ("cvd", "cld"))
+                    if v is not None]
+        if versions:
+            found[name] = max(versions)
+    return found
+
+
+def cvd_problem(path: Path, name: str, sigtool: str = "sigtool") -> str:
+    """Why ``path`` must not be installed as ``name``.cvd, or ""."""
+    if header_version(path) is None:
+        return "not a ClamAV database"
+    checked = subprocess.run([sigtool, f"--info={path}"], capture_output=True, text=True)
+    if checked.returncode != 0 or "Verification OK" not in checked.stdout:
+        return "ClamAV's signature on it does not verify"
+    # The header does not name the database; its contents do (main.info, daily.info...).
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(512)
+            with tarfile.open(fileobj=handle, mode="r|gz") as archive:
+                names = {member.name for member in archive}
+    except (OSError, tarfile.TarError, EOFError) as exc:
+        return f"its contents cannot be read: {exc}"
+    if f"{name}.info" not in names:
+        return f"it is not the {name} database"
+    return ""
+
+
+def receive_signatures(name: str, stream, folder: Optional[Path] = None, sigtool: str = "sigtool") -> Dict[str, Any]:
+    """Install one database sent on ``stream`` if it may be; the outcome, as the manager reads it."""
+    folder = folder or CLAMAV_DB
+    if name not in DATABASES:
+        return {"name": name, "installed": False, "detail": "not a database this desk takes"}
+    # Named NAME.cvd (sigtool judges a file by its name: ClamAV 1.5's refuses
+    # anything else), in a folder of its own, which clamd does not load.
+    landing = folder / ".bootfact-incoming"
+    landing.mkdir(mode=0o700, exist_ok=True)
+    incoming = landing / f"{name}.cvd"
+    size = 0
+    with open(incoming, "wb") as out:
+        while True:
+            chunk = stream.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > DATABASE_MAX_BYTES:
+                out.close()
+                incoming.unlink(missing_ok=True)
+                return {"name": name, "installed": False, "detail": "too large"}
+            out.write(chunk)
+    try:
+        problem = cvd_problem(incoming, name, sigtool)
+        version = header_version(incoming)
+        have = databases(folder).get(name)
+        if not problem and have is not None and version <= have:
+            problem = f"version {version} is not newer than {have}, here"
+        if problem:
+            return {"name": name, "installed": False, "detail": problem}
+        os.chmod(incoming, 0o644)
+        with contextlib.suppress(KeyError, PermissionError, LookupError):
+            shutil.chown(incoming, "clamav", "clamav")
+        incoming.replace(folder / f"{name}.cvd")
+        # freshclam's patched copy of the same database would be loaded too.
+        (folder / f"{name}.cld").unlink(missing_ok=True)
+    finally:
+        incoming.unlink(missing_ok=True)
+    return {"name": name, "installed": True, "version": version, "detail": f"{name} {version} installed"}
+
+
+#: A database's detached signature (ClamAV 1.5): NAME-VERSION.cvd.sign. Without the
+#: one for each file it holds, clamd says "Can't verify database integrity" and exits.
+SIGN_FILE = re.compile(r"^(main|daily|bytecode)-([0-9]{1,9})\.cvd\.sign$")
+SIGN_MAX_BYTES = 64 * 1024
+
+
+def signed(folder: Optional[Path] = None) -> Dict[str, int]:
+    """The databases here whose own detached signature is here too: name -> version.
+    The manager sends the one a database lacks."""
+    folder = folder or CLAMAV_DB
+    held = databases(folder)
+    return {name: version for name, version in held.items() if (folder / f"{name}-{version}.cvd.sign").is_file()}
+
+
+def receive_sign(file_name: str, stream, folder: Optional[Path] = None) -> Dict[str, Any]:
+    """Install one detached signature sent on ``stream``: only for the version of the
+    database held here, only in its shape (ClamAV checks it when it loads)."""
+    folder = folder or CLAMAV_DB
+    match = SIGN_FILE.match(file_name)
+    if not match:
+        return {"name": file_name, "installed": False, "detail": "not a signature file this desk takes"}
+    name, version = match.group(1), int(match.group(2))
+    data = stream.read(SIGN_MAX_BYTES + 1)
+    held = databases(folder).get(name)
+    if held != version:
+        problem = f"{name} here is version {held}, not {version}"
+    elif len(data) > SIGN_MAX_BYTES or not data.startswith(b"#clamsign-"):
+        problem = "not a ClamAV signature file"
+    else:
+        problem = ""
+        try:
+            data.decode("ascii")
+        except UnicodeDecodeError:
+            problem = "not a ClamAV signature file"
+    if problem:
+        return {"name": file_name, "installed": False, "detail": problem}
+    target = folder / file_name
+    temporary = folder / ".bootfact-incoming" / file_name
+    temporary.parent.mkdir(mode=0o700, exist_ok=True)
+    temporary.write_bytes(data)
+    os.chmod(temporary, 0o644)
+    with contextlib.suppress(KeyError, PermissionError, LookupError):
+        shutil.chown(temporary, "clamav", "clamav")
+    temporary.replace(target)
+    for old in folder.glob(f"{name}-*.cvd.sign"):
+        if old.name != file_name:
+            old.unlink(missing_ok=True)
+    return {"name": file_name, "installed": True, "version": version, "detail": f"{file_name} installed"}
+
+
+def signatures_from_manager() -> None:
+    """After the first delivery: freshclam off for good, clamd told to reload."""
+    if not FROM_MANAGER.exists():
+        VERDICTS.mkdir(parents=True, exist_ok=True)
+        FROM_MANAGER.write_text(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n")
+    if systemctl("is-enabled", "clamav-freshclam.service").stdout.strip() != "disabled" or \
+            systemctl("is-active", "--quiet", "clamav-freshclam.service").returncode == 0:
+        systemctl("disable", "--now", "clamav-freshclam.service")
+    if systemctl("is-active", "--quiet", CLAMD_UNIT).returncode == 0:
+        # A running batch takes the new signatures now, with an empty clean cache.
+        # The unit's reload is SIGUSR2: ClamAV 1.5's clamd refuses clamdscan
+        # --reload unless EnableReloadCommand, which would let any local user ask.
+        systemctl("reload", CLAMD_UNIT)
+
+
+def cmd_signatures(name: str) -> None:
+    """The manager's delivery (the fetch key, asked for ``signatures NAME``)."""
+    SIGNATURES_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(SIGNATURES_LOCK, "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        if SIGN_FILE.match(name):
+            # A database's detached signature, which ClamAV 1.5 loads it beside.
+            outcome = receive_sign(name, sys.stdin.buffer)
+        else:
+            outcome = receive_signatures(name, sys.stdin.buffer)
+            if outcome["installed"]:
+                signatures_from_manager()
+    print(json.dumps(outcome))
+    sys.exit(0 if outcome["installed"] else 1)
+
+
+def scan_paths(into: Path, kind: str) -> List[Path]:
+    """What to hand clamscan: each opened filesystem once, never the containers."""
+    if kind in ("computer", "linux", "archive"):
+        # A computer: its volumes (not backup-volume, which holds the VHDX files
+        # those volumes come from; not C, a link to one of them). Linux and Docker:
+        # each archive (a Docker project's volumes, binds, definition, saved images).
+        return sorted(p for p in into.iterdir()
+                      if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
+                      and p.name != "backup-volume")
+    return [into]
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True)
+
+
+@contextlib.contextmanager
+def engine(log=print):
+    """clamd for the scans inside the block when it is installed and answers, else clamscan."""
+    if ENGINE["name"] == "clamd":               # already up for an enclosing batch
+        yield ENGINE["name"]
+        return
+    if not shutil.which("clamdscan"):
+        yield ENGINE["name"]
+        return
+    if systemctl("cat", CLAMD_UNIT).returncode != 0:
+        # No clamd service (the Docker desk, no systemd): a clamd of its own for
+        # the batch, when the image has one - every core instead of clamscan's one.
+        with private_clamd(log) as started:
+            if started:
+                ENGINE["name"] = "clamd"
+            try:
+                yield ENGINE["name"]
+            finally:
+                ENGINE["name"] = "clamscan"
+        return
+    was_running = systemctl("is-active", "--quiet", CLAMD_UNIT).returncode == 0
+    if not was_running:
+        log("starting clamd (loading the signatures once for this batch)")
+        started = systemctl("start", CLAMD_UNIT)
+    if not was_running and started.returncode != 0:
+        log("clamd did not start; scanning with clamscan: " + (started.stderr or started.stdout).strip()[-200:])
+    else:
+        ping = subprocess.run(["clamdscan", f"--ping={CLAMD_WAIT}"], capture_output=True, text=True)
+        if ping.returncode == 0:
+            ENGINE["name"] = "clamd"
+        else:
+            log("clamd did not answer; scanning with clamscan: " + (ping.stderr or ping.stdout).strip()[-200:])
+    try:
+        yield ENGINE["name"]
+    finally:
+        ENGINE["name"] = "clamscan"
+        if not was_running:
+            systemctl("stop", CLAMD_UNIT, CLAMD_SOCKET)
+
+
+#: The batch's own clamd where there is no clamd service (the Docker desk).
+PRIVATE_CLAMD = Path("/run/vmbackup-scan/clamd")
+
+
+@contextlib.contextmanager
+def private_clamd(log=print):
+    """A clamd of the scan's own, with the settings install-desk.sh gives the VM
+    desks' (the limits, no phishing URL heuristics, a large clean-file cache);
+    yields whether it answers. Stopped after the batch."""
+    if not shutil.which("clamd"):
+        yield False
+        return
+    PRIVATE_CLAMD.mkdir(mode=0o700, parents=True, exist_ok=True)
+    conf = PRIVATE_CLAMD / "clamd.conf"
+    conf.write_text("\n".join([
+        f"LocalSocket {PRIVATE_CLAMD / 'clamd.sock'}", "LocalSocketMode 600", "Foreground yes",
+        # A thread more than cores: the one answering MULTISCAN only walks folders.
+        "DatabaseDirectory /var/lib/clamav", f"MaxThreads {(os.cpu_count() or 1) + 1}", "MaxQueue 200",
+        "MaxFileSize 400M", "MaxScanSize 1000M", "StreamMaxLength 400M", "PhishingScanURLs no", "CacheSize 1048576",
+        "LogSyslog no", "LogTime no"]) + "\n")
+    log("starting clamd (loading the signatures once for this batch)")
+    with open(PRIVATE_CLAMD / "clamd.log", "w") as out:
+        daemon = subprocess.Popen(["clamd", f"--config-file={conf}"], stdout=out, stderr=subprocess.STDOUT)
+    ENGINE["conf"] = str(conf)
+    try:
+        ping = subprocess.run(["clamdscan", f"--config-file={conf}", f"--ping={CLAMD_WAIT}"],
+                              capture_output=True, text=True)
+        if ping.returncode != 0 or daemon.poll() is not None:
+            log("clamd did not answer; scanning with clamscan: " + (ping.stderr or ping.stdout).strip()[-200:])
+            ENGINE.pop("conf", None)
+        yield "conf" in ENGINE
+    finally:
+        ENGINE.pop("conf", None)
+        daemon.terminate()
+        try:
+            daemon.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+            daemon.wait()
+
+
+def scan_command(paths: List[Path], listing: Optional[Path]) -> List[str]:
+    """The scan of ``paths`` (directories) or of the files named in ``listing``."""
+    targets = [f"--file-list={listing}"] if listing else [str(p) for p in paths]
+    if ENGINE["name"] == "clamd":
+        # --fdpass: this (root) process opens each file and hands clamd the open
+        # descriptor, so clamd's own user needs no access to the backups;
+        # --multiscan: in parallel for a directory; a file list goes one file at a
+        # time, so run_engine runs one list per core at once.
+        private = [f"--config-file={ENGINE['conf']}"] if ENGINE.get("conf") else []
+        return ["clamdscan", *private, "--fdpass", "--multiscan", "--infected", *targets]
+    return ["clamscan", "--infected", *LIMITS, *([] if listing else ["--recursive"]), *targets]
+
+
+def engine_problem_path() -> Path:
+    """Why the last batch could not scan at all, kept for the summary (cmd_newest)."""
+    return VERDICTS / "engine-problem.json"
+
+
+def engine_check(log=print) -> str:
+    """Scan one harmless file with the batch's engine, as the batch will: "" when it
+    works. A clamd that answered the ping can still be gone (2026-11-28: it refused
+    its databases, "Can't verify database integrity", and exited within 150 ms,
+    and every file of 98 scans then failed to connect): then clamscan is tried, and
+    when that fails too the reason is returned and nothing is scanned."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    probe = WORK / "engine-check.txt"
+    probe.write_text("Bootfact engine check: a harmless file.\n")
+    said = ""
+    try:
+        for attempt in ("as chosen", "clamscan"):
+            if attempt == "clamscan":
+                if ENGINE["name"] == "clamscan":
+                    break
+                log(f"clamd does not scan ({said}); scanning with clamscan")
+                ENGINE["name"] = "clamscan"
+                ENGINE.pop("conf", None)
+            done = subprocess.run(scan_command([probe], None), capture_output=True, text=True)
+            if done.returncode == 0:
+                return ""
+            said = " / ".join(line for line in (done.stderr + done.stdout).splitlines() if line.strip())[-300:] \
+                or f"exit {done.returncode}"
+        return f"{ENGINE['name']} cannot scan: {said}"
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def split_listing(files: List[str], sizes: List[int], parts: int) -> List[List[str]]:
+    """``files`` in ``parts`` lists of about equal bytes, largest first onto the lightest."""
+    lists: List[List[str]] = [[] for _ in range(max(1, min(parts, len(files))))]
+    load = [0] * len(lists)
+    for size, path in sorted(zip(sizes, files), key=lambda pair: -pair[0]):
+        lightest = load.index(min(load))
+        lists[lightest].append(path)
+        load[lightest] += size
+    return lists
+
+
+def run_engine(paths: List[Path], files: List[str], sizes: List[int],
+               listing: Path) -> subprocess.CompletedProcess:
+    """Scan exactly ``files`` (the walk's regular files). clamdscan hands clamd a
+    file list one file at a time (--multiscan parallelises directories only), so
+    for clamd the list is split, one part per core, each part its own clamdscan
+    at the same time; the outputs are joined into one."""
+    parts = split_listing(files, sizes, os.cpu_count() or 1) if ENGINE["name"] == "clamd" else [files]
+    lists = []
+    for number, part in enumerate(parts):
+        target = listing if len(parts) == 1 else listing.with_name(f"{listing.name}.{number}")
+        target.write_text("".join(path + "\n" for path in part), errors="surrogateescape")
+        lists.append(target)
+    with ThreadPoolExecutor(max_workers=len(lists)) as pool:
+        results = list(pool.map(lambda target: subprocess.run(scan_command(paths, target), capture_output=True,
+                                                               text=True), lists))
+    if len(results) == 1:
+        return results[0]
+    codes = [r.returncode for r in results]
+    errors = sum(parse(r.stdout, Path("/"))["errors"] for r in results)
+    found = "".join(line + "\n" for r in results for line in r.stdout.splitlines() if line.endswith(" FOUND"))
+    return subprocess.CompletedProcess(
+        [], 2 if 2 in codes else max(codes), found + f"Total errors: {errors}\n",
+        "".join(r.stderr for r in results))
+
+
+def data_text(size: int) -> str:
+    """Bytes the way ClamAV says them: '812.33 MiB'."""
+    for power, unit in ((4, "TiB"), (3, "GiB"), (2, "MiB"), (1, "KiB")):
+        if size >= 1024 ** power:
+            return f"{size / 1024 ** power:.2f} {unit}"
+    return f"{size} B"
+
+
+def parse(output: str, into: Path) -> Dict[str, Any]:
+    found = []
+    failed = []
+    summary: Dict[str, str] = {}
+    for line in output.splitlines():
+        if line.endswith(" FOUND"):
+            path, _, name = line[:-len(" FOUND")].rpartition(": ")
+            found.append({"path": "/" + os.path.relpath(path, into), "signature": name})
+        elif line.endswith(" ERROR") and line.startswith("/"):
+            # A file the engine could not scan, said on its output, not stderr: kept,
+            # so an incomplete verdict says which and why (TODO P52, tdcoin 2026-11-30).
+            path, _, reason = line[:-len(" ERROR")].rpartition(": ")
+            failed.append({"path": "/" + os.path.relpath(path, into), "reason": reason.strip()})
+        elif ":" in line and not line.startswith("/"):
+            key, _, value = line.partition(":")
+            summary[key.strip()] = value.strip()
+    return {"found": found, "failed": failed, "scanned_files": int(summary.get("Scanned files", "0") or 0),
+            "data_scanned": summary.get("Data scanned", ""), "errors": int(summary.get("Total errors", "0") or 0)}
+
+
+#: A scan goes through its files in chunks of about this much, and keeps how many
+#: chunks are done (progress_dir): stopped at production start, it goes on from there in
+#: the next window if that machine's newest backup is still the same one - a backup
+#: does not change - rather than starting again.
+CHUNK_BYTES = 8 * 1024 ** 3
+CHUNK_FILES = 50000
+
+
+def progress_dir() -> Path:
+    """Where stopped scans' progress is kept, beside the verdicts (not /run: a reboot keeps it)."""
+    return VERDICTS / "progress"
+
+
+def chunks(scan_list: List[str], sizes: Dict[str, int]) -> List[List[str]]:
+    """``scan_list`` in order, cut every CHUNK_BYTES or CHUNK_FILES."""
+    out: List[List[str]] = []
+    current: List[str] = []
+    load = 0
+    for rel in scan_list:
+        if current and (load + sizes.get(rel, 0) > CHUNK_BYTES or len(current) >= CHUNK_FILES):
+            out.append(current)
+            current, load = [], 0
+        current.append(rel)
+        load += sizes.get(rel, 0)
+    if current:
+        out.append(current)
+    return out
+
+
+def progress_path(name: str) -> Path:
+    return progress_dir() / f"{name}.json"
+
+
+def read_progress(name: str, digest: str) -> Optional[Dict[str, Any]]:
+    """What an earlier, stopped scan of exactly this file list finished, or None."""
+    try:
+        saved = json.loads(progress_path(name).read_text())
+    except (OSError, ValueError):
+        return None
+    return saved if isinstance(saved, dict) and saved.get("digest") == digest else None
+
+
+def write_progress(name: str, saved: Dict[str, Any]) -> None:
+    progress_dir().mkdir(parents=True, exist_ok=True)
+    temporary = progress_path(name).with_suffix(".partial")
+    temporary.write_text(json.dumps(saved))
+    temporary.replace(progress_path(name))
+
+
+def forget_progress(vm: str, keep: str = "") -> None:
+    """A machine's stopped scans, but ``keep``: a newer backup or a verdict ends them."""
+    for path in progress_dir().glob("*.json") if progress_dir().is_dir() else []:
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError):
+            saved = {}
+        if saved.get("vm") == vm and path.stem != keep:
+            path.unlink(missing_ok=True)
+
+
+def unfinished() -> List[Dict[str, Any]]:
+    """Scans stopped part-way and not yet finished, for the summary: the manager can
+    say when a machine is cut off night after night."""
+    found = []
+    for path in sorted(progress_dir().glob("*.json")) if progress_dir().is_dir() else []:
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        found.append({key: saved.get(key) for key in ("vm", "run", "version", "chunks_done", "chunks", "nights",
+                                                       "started_utc", "stopped_utc")})
+    return found
+
+
+#: A machine gets a full scan at least this often: today's signatures over every
+#: file, which is how malware identified only since is found in files that did not
+#: change. In between, only what changed since the last scanned backup is read.
+FULL_EVERY_DAYS = 7
+
+
+def index_path(run: str, version: str = "") -> Path:
+    """The file index kept beside a verdict: what the next changes-only scan compares with."""
+    return verdict_path(run, version).with_suffix(".index.gz")
+
+
+def walk(into: Path, roots: List[Path], links: Optional[Dict[str, tuple]] = None,
+         unread: Optional[List[str]] = None) -> Dict[str, tuple]:
+    """Every regular file under the scanned roots: relative path -> (size, mtime). Metadata only.
+    ``links``, if given, gets each hard-linked file's identity: path -> (dev, inode, size, mtime).
+    ``unread``, if given, gets every folder or file the walk could not read: a file never
+    listed is never scanned, so a scan that missed any cannot be called clean (os.walk
+    skips an unreadable folder in silence; on a soft NFS mount a NAS outage makes one)."""
+    entries: Dict[str, tuple] = {}
+
+    def failed(error: OSError) -> None:
+        if unread is not None:
+            unread.append(f"{os.path.relpath(error.filename or '?', into)}: {error.strerror or error}")
+
+    for root in roots:
+        for directory, _dirs, files in os.walk(root, followlinks=False, onerror=failed):
+            for name in files:
+                path = os.path.join(directory, name)
+                try:
+                    st = os.lstat(path)
+                except OSError as exc:
+                    if exc.filename is None:
+                        exc.filename = path
+                    failed(exc)
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    rel = os.path.relpath(path, into)
+                    entries[rel] = (st.st_size, int(st.st_mtime))
+                    if links is not None and st.st_nlink > 1:
+                        links[rel] = (st.st_dev, st.st_ino, st.st_size, int(st.st_mtime))
+    return entries
+
+
+def one_per_file(todo: List[str], links: Dict[str, tuple]) -> tuple:
+    """``todo`` with each hard-linked file once (Windows links most of System32 into
+    WinSxS: a third of a Windows volume's bytes), and the other paths of each file
+    kept, so a finding is reported under every path that leads to it."""
+    first: Dict[tuple, str] = {}
+    scan_list: List[str] = []
+    others: Dict[str, List[str]] = {}
+    for rel in todo:
+        key = links.get(rel)
+        if key is None:
+            scan_list.append(rel)
+        elif key in first:
+            others.setdefault(first[key], []).append(rel)
+        else:
+            first[key] = rel
+            scan_list.append(rel)
+    return scan_list, others
+
+
+def write_index(target: Path, entries: Dict[str, tuple]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".partial")
+    with gzip.open(temporary, "wt", encoding="utf-8", errors="surrogateescape") as out:
+        for path, (size, mtime) in entries.items():
+            out.write(json.dumps([path, size, mtime]) + "\n")
+    temporary.replace(target)
+
+
+def read_index(source: Path) -> Dict[str, tuple]:
+    entries: Dict[str, tuple] = {}
+    with gzip.open(source, "rt", encoding="utf-8", errors="surrogateescape") as handle:
+        for line in handle:
+            path, size, mtime = json.loads(line)
+            entries[path] = (size, mtime)
+    return entries
+
+
+def changed(current: Dict[str, tuple], baseline: Dict[str, tuple]) -> List[str]:
+    """New files, and files whose size or modification time differ from the baseline."""
+    return sorted(path for path, meta in current.items() if baseline.get(path) != meta)
+
+
+def _utc(stamp: str) -> float:
+    try:
+        return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def full_scan_utc(record: Dict[str, Any]) -> str:
+    """When the machine's last full scan behind this verdict ran (a verdict from before
+    changes-only scans existed was a full scan)."""
+    if record.get("full_scan_utc"):
+        return str(record["full_scan_utc"])
+    return str(record.get("scanned_utc") or "") if record.get("scan_kind", "full") == "full" else ""
+
+
+def full_day(vm: str) -> int:
+    """The machine's own day of the week (0 Monday) for its full scan, from its name:
+    the machines' full scans spread over the week instead of all falling on one night."""
+    return int(hashlib.sha256(vm.encode("utf-8", "surrogateescape")).hexdigest(), 16) % 7
+
+
+def full_due(record: Dict[str, Any], now: Optional[float] = None) -> bool:
+    """A full scan on the machine's own day (if not already done that day), and in
+    any case once its last full scan is FULL_EVERY_DAYS old."""
+    now = time.time() if now is None else now
+    last = _utc(full_scan_utc(record))
+    if now - last >= FULL_EVERY_DAYS * 86400:
+        return True
+    today = datetime.fromtimestamp(now, timezone.utc)
+    return (today.weekday() == full_day(str(record.get("vm") or ""))
+            and datetime.fromtimestamp(last, timezone.utc).date() != today.date())
+
+
+def baseline_for(run: Dict[str, Any], version: str = "") -> Optional[Dict[str, Any]]:
+    """The machine's most recent clean or infected verdict before this backup, with
+    its index, if any. An infected one counts only when every file was read (no
+    errors): the next scan reads what changed plus the files it flagged, which is
+    what a full scan would tell about those files with the same signatures."""
+    this = verdict_path(run["run"], version)
+    best = None
+    for record in verdicts_list():
+        if record.get("vm") != run["vm"] or record.get("verdict") not in ("clean", "infected"):
+            continue
+        if record.get("verdict") == "infected" and (record.get("errors") or 0):
+            continue
+        if verdict_path(record.get("run", ""), record.get("version") or "") == this:
+            continue
+        if (record.get("backup_utc") or "") > (run.get("created_utc") or ""):
+            continue
+        if not index_path(record.get("run", ""), record.get("version") or "").is_file():
+            continue
+        if best is None or (record.get("backup_utc") or "") > (best.get("backup_utc") or ""):
+            best = record
+    return best
+
+
+#: How vmbackup-browse open says what of a guest it could not mount (its NOT_MOUNTED).
+NOT_MOUNTED = "not mounted: "
+#: Where vmbackup-browse records what it opened (its STATE).
+BROWSE_STATE = Path("/run/vmbackup-browse")
+
+
+def left_open(into: Path) -> bool:
+    """Whether ``into`` is still open: browse's record of it, or a mount at or just
+    under it. A closed backup leaves its empty directory behind, which is not."""
+    if (BROWSE_STATE / f"{into.name}.json").exists():
+        return True
+    if not into.is_dir():
+        return False
+    try:
+        return os.path.ismount(into) or any(os.path.ismount(p) for p in into.iterdir())
+    except OSError:
+        return True                    # unreadable: treat as open, closing is harmless
+
+
+def scan(run: Dict[str, Any], version: str = "", log=print, mode: str = "auto") -> Dict[str, Any]:
+    """Open one backup read-only, scan it, close it; keep and return the verdict.
+
+    ``mode``: ``full`` scans every file; ``auto`` scans only what changed since the
+    machine's last clean scanned backup (its file index), unless there is none or
+    the machine's last full scan is FULL_EVERY_DAYS old - then it is a full scan.
+    """
+    if not shutil.which("clamscan"):
+        die("ClamAV is not installed (apt install clamav clamav-freshclam)")
+    name = f"{Path(run['run']).parent.name}-{Path(run['run']).name}{'-v' + version if version else ''}"
+    into = WORK / name
+    WORK.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    base = None if mode == "full" else baseline_for(run, version)
+    if base is not None and full_due(base):
+        base = None
+    record: Dict[str, Any] = {"vm": run["vm"], "run": run["run"], "version": version, "kind": run["kind"],
+                              "backup_utc": run.get("created_utc"), "signatures": signatures(),
+                              "scanned_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                              "scan_kind": "changes" if base else "full"}
+    if base:
+        record["baseline"] = Path(base["run"]).name + (f"-v{base['version']}" if base.get("version") else "")
+        record["full_scan_utc"] = full_scan_utc(base)
+    else:
+        record["full_scan_utc"] = record["scanned_utc"]
+    if left_open(into):
+        # Only scans use WORK and they hold the lock: this is left by a scan that was
+        # killed (a restart, a crash) - close it, or the backup reads "already open".
+        log(f"closing {into.name}, left open by an interrupted scan")
+        browse("close", str(into))
+    if run["kind"] in ARCHIVE_KINDS and not version and ENGINE["name"] == "clamd":
+        # Read start to finish, each file handed to clamd as the stream passes: no
+        # mount, no copy, any size (TODO P52).
+        return scan_streamed(run, record, base, name, started, log)
+    opened = browse(*(["open", run["run"], "--into", str(into)] + (["--version", version] if version else [])))
+    if opened.returncode != 0:
+        record.update(verdict="unscannable", detail=(opened.stderr or opened.stdout).strip()[-400:])
+    else:
+        # What of the guest the open could not mount was never read: never "clean".
+        not_mounted = [line[len(NOT_MOUNTED):] for line in opened.stdout.splitlines()
+                       if line.startswith(NOT_MOUNTED)]
+        if not_mounted:
+            record["not_mounted"] = not_mounted
+        listing = WORK / f"{name}.files"
+        try:
+            paths = scan_paths(into, run["kind"])
+            links: Dict[str, tuple] = {}
+            unread: List[str] = []
+            entries = walk(into, paths, links, unread)
+            if base:
+                todo = changed(entries, read_index(index_path(base["run"], base.get("version") or "")))
+                record["changed_files"] = len(todo)
+                # Flagged last time and unchanged: read again, or it would vanish
+                # from the verdict without having been cleared.
+                flagged = sorted({str(f.get("path", "")).lstrip("/") for f in base.get("found") or []}
+                                 & (set(entries) - set(todo)))
+                if flagged:
+                    record["flagged_again"] = len(flagged)
+                    todo = sorted(set(todo) | set(flagged))
+                log(f"scanning {run['vm']} ({Path(run['run']).name}): {len(todo)} new or changed file(s) "
+                    f"of {len(entries)} since {record['baseline']}")
+            else:
+                todo = sorted(entries)
+                log(f"scanning {run['vm']} ({Path(run['run']).name}{', version ' + version if version else ''}): "
+                    f"every file ({len(entries)}) in " + ", ".join(str(p.relative_to(WORK)) for p in paths))
+            # Always the walk's regular files, never the directories: clamd counts every
+            # device node, socket and FIFO in a Linux root (/dev/null, mysql.sock) as an
+            # error, which made every full scan of a Linux machine "incomplete".
+            if todo:
+                record["engine"] = ENGINE["name"]
+                scan_list, others = one_per_file(todo, links)
+                if others:
+                    record["hard_links_once"] = len(todo) - len(scan_list)
+                sizes = {rel: entries[rel][0] for rel in scan_list}
+                parts = chunks(scan_list, sizes)
+                digest = hashlib.sha256(json.dumps([record["scan_kind"], record.get("baseline", ""), scan_list],
+                                                   ensure_ascii=False).encode("utf-8", "surrogateescape")).hexdigest()
+                forget_progress(run["vm"], keep=name)
+                saved = read_progress(name, digest) or {
+                    "vm": run["vm"], "run": run["run"], "version": version, "digest": digest, "chunks": len(parts),
+                    "chunks_done": 0, "found": [], "scanned_files": 0, "errors": 0, "code": 0, "stderr": "",
+                    "nights": 0, "started_utc": record["scanned_utc"], "signatures": record["signatures"]}
+                if saved["chunks_done"]:
+                    record["resumed"] = {"started_utc": saved["started_utc"], "chunks_before": saved["chunks_done"],
+                                         "chunks": len(parts), "signatures_before": saved.get("signatures")}
+                    log(f"{run['vm']}: going on from chunk {saved['chunks_done'] + 1} of {len(parts)}, "
+                        f"stopped part-way since {saved['started_utc']}")
+                saved["nights"] = int(saved.get("nights") or 0) + 1
+                if len(parts) > 1:
+                    write_progress(name, saved)
+                for number in range(int(saved["chunks_done"]), len(parts)):
+                    part = parts[number]
+                    result = run_engine(paths, [str(into / rel) for rel in part], [sizes[rel] for rel in part],
+                                        listing)
+                    got = parse(result.stdout, into)
+                    saved["found"] += got["found"]
+                    saved["failed"] = list(saved.get("failed") or []) + got["failed"]
+                    # clamdscan's summary counts no files: what was handed to it.
+                    saved["scanned_files"] += got["scanned_files"] or len(part)
+                    saved["errors"] += got["errors"]
+                    saved["code"] = max(int(saved["code"]), result.returncode)
+                    saved["stderr"] = (saved["stderr"] + result.stderr)[-2000:]
+                    saved["chunks_done"] = number + 1
+                    saved["stopped_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if number + 1 < len(parts):
+                        write_progress(name, saved)
+                if saved.get("failed"):
+                    record["failed_files"] = saved["failed"]
+                record.update(found=saved["found"], errors=saved["errors"],
+                              # Each hard-linked file's bytes once, as it was read; each path counts.
+                              scanned_files=saved["scanned_files"] + len(todo) - len(scan_list),
+                              data_scanned=data_text(sum(sizes.values())))
+                record["found"] += [dict(f, path="/" + other) for f in list(record["found"])
+                                    for other in others.get(f["path"].lstrip("/"), [])]
+                code, errors = int(saved["code"]), saved["stderr"]
+                forget_progress(run["vm"])
+            else:
+                record.update(found=[], scanned_files=0, data_scanned="0 B", errors=0)
+                code, errors = 0, ""
+            # 0 clean, 1 something found, 2 an error (some file could not be read).
+            # A file the listing could not read was never handed to the engine, so
+            # its errors count as the engine's: never "clean" with files missed.
+            if unread:
+                record["unread"] = len(unread)
+            if record["found"]:
+                record["verdict"] = "infected"
+            elif code == 0 and not unread and not not_mounted:
+                record["verdict"] = "clean"
+            else:
+                record["verdict"] = "incomplete"
+                absent = f"not mounted, so not scanned: {'; '.join(not_mounted)}" if not_mounted else ""
+                missed = (f"{len(unread)} file(s) or folder(s) could not be read, so were not "
+                          f"scanned: {'; '.join(unread[:3])}" if unread else "")
+                failed = record.get("failed_files") or []
+                refused = (f"{len(failed)} file(s) {record.get('engine') or ENGINE['name']} could not scan: "
+                           + "; ".join(f"{f['path']} ({f['reason']})" for f in failed[:3]) if failed else "")
+                record["detail"] = "; ".join(x for x in (absent, missed, refused, errors.strip()) if x)[-400:] \
+                    or f"{record.get('engine') or ENGINE['name']} reported errors"
+            # The next changes-only scan of this machine compares with this backup.
+            write_index(index_path(run["run"], version), entries)
+            if record["verdict"] == "infected":
+                # Checked at once, while the backup is open: the verdict reaches the
+                # manager with each file's hash, size and signer, so an administrator
+                # can judge it, and a file already allowed there is matched.
+                try:
+                    record["check"] = check_files(record, into, log)
+                except (SystemExit, Exception) as exc:   # die() exits; the batch goes on
+                    record["check_problem"] = str(exc) if isinstance(exc, Exception) else \
+                        "the check could not run (see the scan's log)"
+                    log(f"{run['vm']}: {record['check_problem']}")
+        finally:
+            for stale in WORK.glob(f"{listing.name}*"):
+                stale.unlink(missing_ok=True)
+            closed = browse("close", str(into))
+            if closed.returncode != 0:
+                record["close_problem"] = (closed.stderr or closed.stdout).strip()[-300:]
+    record["seconds"] = round(time.time() - started)
+    target = verdict_path(run["run"], version)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(record, indent=2) + "\n")
+    write_summary()
+    return record
+
+
+# -- streaming an archive to clamd (TODO P52) ------------------------------------
+#
+# A Linux or Docker backup is a set of .tar.zst archives, each a single zstd frame.
+# Read through ratarmount, a file out of order is decompressed again from an earlier
+# point: lucent-live's 592 MiB took 547 s (2026-11-30). Read as a stream instead -
+# zstd, then tar, start to finish - each regular file goes to clamd over its socket
+# (INSTREAM) as it passes: one pass, nothing written, any archive size. Python's tar
+# reader also reads the GNU sparse members ratarmount 1.3.0 could not open.
+STREAM_CHUNK = 1 << 20
+#: A file larger than this is not scanned, as clamscan's --max-filesize and clamd's
+#: MaxFileSize; clamd's StreamMaxLength is set to the same (install-desk.sh).
+STREAM_MAX = 400 * 1024 ** 2
+
+
+def clamd_socket() -> str:
+    """The clamd this batch uses: the desk's service, or the batch's own (the Docker desk)."""
+    conf = Path(ENGINE["conf"]) if ENGINE.get("conf") else Path("/etc/clamav/clamd.conf")
+    for line in conf.read_text().splitlines():
+        if line.startswith("LocalSocket "):
+            return line.split(None, 1)[1].strip()
+    raise RuntimeError(f"{conf} names no LocalSocket")
+
+
+def instream(socket_path: str, chunks) -> str:
+    """One file's bytes to clamd (INSTREAM); its answer, e.g. "stream: OK"."""
+    import socket  # noqa: PLC0415
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(600)
+        conn.connect(socket_path)
+        conn.sendall(b"zINSTREAM\0")
+        for chunk in chunks:
+            if chunk:
+                conn.sendall(len(chunk).to_bytes(4, "big") + chunk)
+        conn.sendall(b"\0\0\0\0")
+        reply = b""
+        while not reply.endswith(b"\0"):
+            part = conn.recv(4096)
+            if not part:
+                break
+            reply += part
+    return reply.rstrip(b"\0").decode("utf-8", "replace").strip()
+
+
+def judge(reply: str, rel: str, out: Dict[str, Any]) -> None:
+    if reply.endswith(" FOUND"):
+        out["found"].append({"path": "/" + rel, "signature": reply[len("stream: "):-len(" FOUND")].strip()})
+    elif reply.endswith("ERROR") or not reply.endswith(" OK"):
+        out["failed"].append({"path": "/" + rel, "reason": reply.removeprefix("stream: ").removesuffix(" ERROR")
+                              or "no answer from clamd"})
+
+
+def stream_archive(run_dir: Path, image: str, wanted, sock: str) -> Dict[str, Any]:
+    """Every regular file of one archive: its index entry, and, where ``wanted(rel,
+    meta)``, clamd's verdict on it. Hard links are scanned once, under their target."""
+    import tarfile  # noqa: PLC0415
+
+    folder = image.removeprefix("fs-").removesuffix(".tar.zst")
+    out: Dict[str, Any] = {"entries": {}, "found": [], "failed": [], "scanned": 0, "bytes": 0, "links": {},
+                           "too_large": 0}
+    archive = run_dir / image
+    decompress = subprocess.Popen(["zstd", "-q", "-d", "-c", str(archive)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
+    try:
+        if not image.endswith(".tar.zst"):
+            # A database dump: one compressed file, shown as ratarmount shows it.
+            rel = f"{folder}/{image.removesuffix('.zst')}"
+            size = 0
+
+            def dump():
+                nonlocal size
+                for chunk in iter(lambda: decompress.stdout.read(STREAM_CHUNK), b""):
+                    sent = chunk[:max(0, STREAM_MAX - size)]
+                    size += len(chunk)
+                    if sent:
+                        yield sent
+
+            judge(instream(sock, dump()), rel, out)
+            out["entries"][rel] = (size, int(archive.stat().st_mtime))
+            out["scanned"], out["bytes"] = 1, min(size, STREAM_MAX)
+        else:
+            with tarfile.open(fileobj=decompress.stdout, mode="r|") as tar:
+                for member in tar:
+                    path = member.name[2:] if member.name.startswith("./") else member.name
+                    if not path or path == ".":
+                        continue
+                    rel = f"{folder}/{path}"
+                    meta = (member.size, int(member.mtime))
+                    if member.islnk():
+                        target = f"{folder}/{member.linkname[2:] if member.linkname.startswith('./') else member.linkname}"
+                        out["entries"][rel] = out["entries"].get(target, meta)
+                        out["links"][rel] = target
+                        continue
+                    if not member.isreg():
+                        continue
+                    out["entries"][rel] = meta
+                    if not wanted(rel, meta):
+                        continue
+                    if member.size > STREAM_MAX:
+                        out["too_large"] += 1
+                        continue
+                    handle = tar.extractfile(member)
+                    judge(instream(sock, iter(lambda: handle.read(STREAM_CHUNK), b"")), rel, out)
+                    out["scanned"] += 1
+                    out["bytes"] += member.size
+    except (OSError, tarfile.TarError, EOFError) as exc:
+        out["failed"].append({"path": "/" + folder, "reason": f"the archive could not be read: {exc}"})
+    finally:
+        decompress.stdout.close()
+        said = decompress.stderr.read().decode("utf-8", "replace").strip()
+        if decompress.wait() not in (0, -13) and not any(f["path"] == "/" + folder for f in out["failed"]):
+            out["failed"].append({"path": "/" + folder, "reason": f"zstd could not read it: {said[-200:]}"})
+    return out
+
+
+def scan_streamed(run: Dict[str, Any], record: Dict[str, Any], base: Optional[Dict[str, Any]], name: str,
+                  started: float, log) -> Dict[str, Any]:
+    """scan() for an archive run, read as a stream (TODO P52); resumed archive by archive."""
+    run_dir = Path(run["run"])
+    try:
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        record.update(verdict="unscannable", detail=f"its manifest could not be read: {exc}")
+        return settle(record, run, "", {}, started, log)
+    images = [str(d.get("image") or "") for d in manifest.get("disks") or [] if d.get("image")]
+    baseline = read_index(index_path(base["run"], base.get("version") or "")) if base else None
+    flagged = {str(f.get("path", "")).lstrip("/") for f in (base or {}).get("found") or []}
+
+    def wanted(rel: str, meta: tuple) -> bool:
+        return baseline is None or baseline.get(rel) != meta or rel in flagged
+
+    sock = clamd_socket()
+    record["engine"] = "clamd"
+    record["read"] = "streamed"
+    digest = hashlib.sha256(json.dumps([record["scan_kind"], record.get("baseline", ""), images]).encode()).hexdigest()
+    forget_progress(run["vm"], keep=name)
+    saved = read_progress(name, digest) or {
+        "vm": run["vm"], "run": run["run"], "version": "", "digest": digest, "chunks": len(images), "chunks_done": 0,
+        "done": [], "found": [], "failed": [], "scanned_files": 0, "bytes": 0, "too_large": 0, "nights": 0,
+        "started_utc": record["scanned_utc"], "signatures": record["signatures"]}
+    if saved["chunks_done"]:
+        record["resumed"] = {"started_utc": saved["started_utc"], "chunks_before": saved["chunks_done"],
+                             "chunks": len(images), "signatures_before": saved.get("signatures")}
+        log(f"{run['vm']}: going on from archive {saved['chunks_done'] + 1} of {len(images)}, "
+            f"stopped part-way since {saved['started_utc']}")
+    saved["nights"] = int(saved.get("nights") or 0) + 1
+    log(f"scanning {run['vm']} ({run_dir.name}): {len(images)} archive(s), read as a stream"
+        + (f", only what changed since {record['baseline']}" if baseline is not None else ", every file"))
+    entries: Dict[str, tuple] = {}
+    links: Dict[str, str] = {}
+    for image in images:
+        done = image in saved["done"]
+        # A finished archive is read again for its index only (scanned before a stop).
+        got = stream_archive(run_dir, image, (lambda rel, meta: False) if done else wanted, sock)
+        entries.update(got["entries"])
+        links.update(got["links"])
+        if done:
+            continue
+        for key in ("found", "failed"):
+            saved[key] += got[key]
+        saved["scanned_files"] += got["scanned"]
+        saved["bytes"] += got["bytes"]
+        saved["too_large"] += got["too_large"]
+        saved["done"].append(image)
+        saved["chunks_done"] = len(saved["done"])
+        saved["stopped_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if saved["chunks_done"] < len(images):
+            write_progress(name, saved)
+    found = list(saved["found"])
+    # A finding under every path that leads to it, hard links included.
+    found += [dict(f, path="/" + link) for link, target in links.items() for f in saved["found"]
+              if f["path"] == "/" + target]
+    if baseline is not None:
+        record["changed_files"] = len(changed(entries, baseline))
+    if saved["too_large"]:
+        record["too_large"] = saved["too_large"]
+    if saved["failed"]:
+        record["failed_files"] = saved["failed"]
+    record.update(found=found, errors=len(saved["failed"]), scanned_files=saved["scanned_files"],
+                  data_scanned=data_text(saved["bytes"]))
+    forget_progress(run["vm"])
+    write_index(index_path(run["run"], ""), entries)
+    if found:
+        record["verdict"] = "infected"
+    elif saved["failed"]:
+        failed = saved["failed"]
+        record["verdict"] = "incomplete"
+        record["detail"] = (f"{len(failed)} file(s) clamd could not scan: "
+                            + "; ".join(f"{f['path']} ({f['reason']})" for f in failed[:3]))[-400:]
+    else:
+        record["verdict"] = "clean"
+    return settle(record, run, name, entries, started, log)
+
+
+def settle(record: Dict[str, Any], run: Dict[str, Any], name: str, entries: Dict[str, tuple], started: float,
+           log) -> Dict[str, Any]:
+    """A streamed scan's end: a finding checked on the opened backup (its files'
+    signatures need the files), then the verdict kept and the summary written."""
+    if record.get("verdict") == "infected" and name:
+        into = WORK / name
+        opened = browse("open", run["run"], "--into", str(into))
+        if opened.returncode != 0:
+            record["check_problem"] = "the backup could not be opened to check the finding"
+        else:
+            try:
+                record["check"] = check_files(record, into, log)
+            except (SystemExit, Exception) as exc:   # die() exits; the batch goes on
+                record["check_problem"] = str(exc) if isinstance(exc, Exception) else \
+                    "the check could not run (see the scan's log)"
+                log(f"{run['vm']}: {record['check_problem']}")
+            finally:
+                browse("close", str(into))
+    record["seconds"] = round(time.time() - started)
+    target = verdict_path(run["run"], "")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(record, indent=2) + "\n")
+    write_summary()
+    return record
+
+
+def mount_of(run: str) -> str:
+    """The repository mount a run lies in: /mnt/repo/<mount>/repository/<vm>/<run>."""
+    try:
+        parts = Path(run).relative_to(REPO_ROOT).parts
+    except ValueError:
+        return ""
+    return parts[0] if parts else ""
+
+
+# -- checking a finding ------------------------------------------------------
+#
+# ClamAV's generic rules ("Packed", "Packer", section hashes) misfire on large
+# Microsoft binaries (PC-TEST01, 2026-10-09: msedge.dll, mssecflt.sys). A file
+# whose Authenticode signature chains to Microsoft's own root, checked at the time
+# it was signed, and whose contents still match what was signed, is a genuine
+# Microsoft file. Only Microsoft's two code-signing roots are trusted here - pinned
+# by fingerprint, shipped with the desk, never fetched - because signed malware
+# exists: "signed" alone proves nothing.
+MS_ROOTS = Path("/usr/local/lib/vmbackup/microsoft-roots.pem")
+MS_ROOT_FINGERPRINTS = {
+    "8F43288AD272F3103B6FB1428485EA3014C0BCFE": "Microsoft Root Certificate Authority 2011",
+    "3B1EFD3A66EA28B16697394703A72CA340A05BD5": "Microsoft Root Certificate Authority 2010",
+}
+#: What a check says about one file, and whether that clears it.
+CHECK_TEXT = {
+    "microsoft": "signed by Microsoft and unchanged since: likely a false positive",
+    "other-signer": "signed, but not by Microsoft: treat as real",
+    "unsigned": "not signed: treat as real",
+    "modified": "changed after it was signed: treat as real",
+    "unverified": "its signature could not be verified: treat as real",
+    "missing": "not found in the backup: treat as real",
+}
+
+
+def pinned_roots(roots: Path = MS_ROOTS) -> Path:
+    """The roots file, refused unless it holds exactly the two pinned certificates."""
+    text = roots.read_text()
+    found = set()
+    for cert in re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S):
+        out = subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha1"], input=cert,
+                             capture_output=True, text=True).stdout
+        found.add(out.split("=", 1)[-1].strip().replace(":", "").upper())
+    if found != set(MS_ROOT_FINGERPRINTS):
+        die(f"{roots} does not hold exactly Microsoft's two pinned code-signing roots")
+    return roots
+
+
+def _signed_at(stamp: str) -> Optional[int]:
+    try:
+        return int(datetime.strptime(" ".join(stamp.split()), "%b %d %H:%M:%S %Y GMT")
+                   .replace(tzinfo=timezone.utc).timestamp())
+    except ValueError:
+        return None
+
+
+def authenticode(path: Path, roots: Path) -> Dict[str, Any]:
+    """One file's Authenticode verdict against Microsoft's roots (osslsigncode)."""
+    def verify(*extra: str) -> str:
+        done = subprocess.run(["osslsigncode", "verify", "-in", str(path), "-CAfile", str(roots),
+                               "-TSA-CAfile", str(roots), *extra], capture_output=True, text=True)
+        return done.stdout + done.stderr
+
+    if not path.is_file():
+        return {"result": "missing"}
+    out = verify()
+    current = re.search(r"Current message digest\s*:\s*([0-9A-Fa-f]+)", out)
+    calculated = re.search(r"Calculated message digest\s*:\s*([0-9A-Fa-f]+)", out)
+    if not current or not calculated:
+        return {"result": "unsigned" if re.search(r"No signature|Unable to extract|not signed", out, re.I)
+                else "unverified", "detail": out.strip().splitlines()[-1][:200] if out.strip() else ""}
+    signer = re.search(r"Signer #0:\s*\n\s*Subject:\s*(.+)", out)
+    signer_text = signer.group(1).strip() if signer else ""
+    name = re.search(r"CN\s*=\s*([^/,]+)", signer_text)
+    stamp = re.search(r"Timestamp time:\s*(.+? GMT)", out)
+    record: Dict[str, Any] = {"signer": name.group(1).strip() if name else signer_text,
+                              "signed_utc": ""}
+    if current.group(1).upper() != calculated.group(1).upper():
+        return dict(record, result="modified")
+    ok = "Signature verification: ok" in out
+    when = _signed_at(stamp.group(1)) if stamp else None
+    if when is not None:
+        record["signed_utc"] = datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Code-signing certificates are short-lived: Windows judges a signature at
+        # its timestamp, so the check does too.
+        ok = ok or "Signature verification: ok" in verify("-time", str(when))
+    if ok:
+        return dict(record, result="microsoft")
+    return dict(record, result="other-signer" if record["signer"] and "Microsoft" not in record["signer"]
+                else "unverified")
+
+
+def check_files(record: Dict[str, Any], into: Path, log=print) -> Dict[str, Any]:
+    """Each flagged file of a backup already open at ``into``: hash, size, signature."""
+    if not shutil.which("osslsigncode"):
+        die("osslsigncode is not installed (apt install osslsigncode)")
+    roots = pinned_roots()
+    files = []
+    for found in record.get("found") or []:
+        target = into / str(found.get("path", "")).lstrip("/")
+        log(f"checking {found.get('path')}")
+        entry = {"path": found.get("path"), "signature": found.get("signature")}
+        if target.is_file():
+            digest = hashlib.sha256()
+            with open(target, "rb") as handle:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(block)
+            entry.update(sha256=digest.hexdigest(), bytes=target.stat().st_size)
+        entry.update(authenticode(target, roots))
+        files.append(entry)
+    genuine = sum(1 for f in files if f["result"] == "microsoft")
+    likely = bool(files) and genuine == len(files)
+    summary = (f"all {len(files)} file(s) signed by Microsoft and unchanged: likely a false positive" if likely
+               else f"{len(files) - genuine} of {len(files)} file(s) not shown to be genuine Microsoft files: treat as real")
+    return {"checked_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "summary": summary, "likely_false_positive": likely, "files": files}
+
+
+def check(record: Dict[str, Any], log=print) -> Dict[str, Any]:
+    """Open an infected backup read-only and check each flagged file; keep the result."""
+    if record.get("verdict") != "infected":
+        die(f"{record.get('vm')}: the verdict is {record.get('verdict')}, there is nothing to check")
+    version = record.get("version") or ""
+    into = WORK / f"{Path(record['run']).parent.name}-{Path(record['run']).name}{'-v' + version if version else ''}-check"
+    WORK.mkdir(parents=True, exist_ok=True)
+    if left_open(into):
+        browse("close", str(into))
+    opened = browse(*(["open", record["run"], "--into", str(into)] + (["--version", version] if version else [])))
+    if opened.returncode != 0:
+        die(f"could not open {record['vm']}: {(opened.stderr or opened.stdout).strip()[-300:]}")
+    try:
+        record["check"] = check_files(record, into, log)
+    finally:
+        browse("close", str(into))
+    record.pop("check_problem", None)
+    verdict_path(record["run"], version).write_text(json.dumps(record, indent=2) + "\n")
+    write_summary()
+    return record
+
+
+# -- the allow-list ----------------------------------------------------------
+#
+# Files an administrator allowed on the manager, after a check here showed them
+# genuine Microsoft files. They reach the desk in the manager's fetch (``exchange``,
+# the fetch key's one command) and become a ClamAV hash allow-list: those exact
+# files, by SHA-256 and size, are never flagged again; every rule stays active for
+# every other file. Nothing else is accepted from the manager.
+ALLOWED_DB = Path("/var/lib/clamav/bootfact-allowed.sfp")
+ALLOW_LINE = re.compile(r"\A[0-9a-f]{64}\Z")
+ALLOW_NAME = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def parse_allowlist(text: str) -> List[Dict[str, Any]]:
+    """The manager's allow-list (JSON list of {sha256, bytes, name}); refuse anything malformed."""
+    if not text.strip():
+        return []
+    data = json.loads(text)
+    entries = data.get("allowed") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or len(entries) > 10000:
+        raise ValueError("expected {\"allowed\": [...]}")
+    out = []
+    for entry in entries:
+        sha = str((entry or {}).get("sha256", "")).lower()
+        size = (entry or {}).get("bytes")
+        if not ALLOW_LINE.match(sha) or not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            raise ValueError(f"malformed entry: {str(entry)[:120]}")
+        name = ALLOW_NAME.sub("_", str(entry.get("name") or "allowed"))[:60] or "allowed"
+        out.append({"sha256": sha, "bytes": size, "name": name})
+    return out
+
+
+def write_allowed_db(entries: List[Dict[str, Any]], target: Optional[Path] = None) -> bool:
+    """ClamAV's .sfp (``sha256:size:name``), written only when it changes. Returns whether it did."""
+    target = target or ALLOWED_DB
+    lines = sorted({f"{e['sha256']}:{e['bytes']}:Bootfact-allowed-{e['name']}" for e in entries})
+    text = "".join(line + "\n" for line in lines)
+    if not lines:
+        if target.exists():
+            target.unlink()
+            return True
+        return False
+    if target.exists() and target.read_text() == text:
+        return False
+    temporary = target.with_suffix(".partial")
+    temporary.write_text(text)
+    os.chmod(temporary, 0o644)
+    temporary.replace(target)
+    return True
+
+
+def apply_allowlist(entries: List[Dict[str, Any]]) -> List[str]:
+    """An INFECTED verdict whose every finding is now allowed is clean: the scan
+    covered every other file already. The findings are kept, as allowed. Returns
+    the machines changed."""
+    allowed = {(e["sha256"], e["bytes"]) for e in entries}
+    changed = []
+    for path in sorted(VERDICTS.glob("*/*.json")) if VERDICTS.is_dir() else []:
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if record.get("verdict") != "infected":
+            continue
+        checked = {f.get("path"): f for f in (record.get("check") or {}).get("files") or []}
+        found = record.get("found") or []
+        keys = [(checked.get(f.get("path"), {}).get("sha256"), checked.get(f.get("path"), {}).get("bytes"))
+                for f in found]
+        if found and all(key in allowed for key in keys):
+            record.update(verdict="clean", allowed_findings=found, found=[],
+                          allowed_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            path.write_text(json.dumps(record, indent=2) + "\n")
+            changed.append(str(record.get("vm")))
+    return changed
+
+
+
+
+def repository_mounted(mount: str) -> bool:
+    """Is /mnt/repo/<mount> really the repository share - not autofs's placeholder,
+    nor the empty directory an unmounted share leaves? Touching it mounts it."""
+    path = REPO_ROOT / mount
+    try:
+        os.listdir(path)
+        table = MOUNTS.read_text()
+    except OSError:
+        return False
+    return any(len(f) > 2 and f[1] == str(path) and f[2] != "autofs"
+               for f in (line.split() for line in table.splitlines()))
+
+
+def prune_gone(log=None) -> List[str]:
+    """Drop the verdicts of backups that no longer exist (retention removed them):
+    otherwise an infected backup pruned away keeps its alarm for ever. Only when
+    the repository is really mounted, the machine's directory is there and the run
+    is not; anything less certain keeps the verdict. Returns what was dropped."""
+    mounted: Dict[str, bool] = {}
+    dropped = []
+    for path in sorted(VERDICTS.glob("*/*.json")) if VERDICTS.is_dir() else []:
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        run = Path(str(record.get("run") or ""))
+        mount = mount_of(str(run))
+        if not mount:
+            continue
+        if mount not in mounted:
+            mounted[mount] = repository_mounted(mount)
+        if not mounted[mount] or not run.parent.is_dir() or run.exists():
+            continue
+        path.unlink(missing_ok=True)
+        index_path(str(run), record.get("version") or "").unlink(missing_ok=True)
+        line = (f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {record.get('vm')} "
+                f"{run.name} {record.get('verdict')}: the backup is gone, its verdict dropped")
+        # One line per verdict dropped, beside the verdicts.
+        with open(VERDICTS / "pruned.log", "a", encoding="utf-8") as out:
+            out.write(line + "\n")
+        dropped.append(line)
+        if log:
+            log(line)
+    return dropped
+
+
+def write_summary() -> None:
+    """Every verdict kept here, in the shape the manager reads; readable, holds no secret."""
+    prune_gone()
+    verdicts = []
+    for record in verdicts_list():
+        checked = {f.get("path"): f for f in (record.get("check") or {}).get("files") or []}
+        verdicts.append({"mount": mount_of(record.get("run", "")), "vm": record.get("vm"),
+                         "run": Path(record.get("run", "")).name, "version": record.get("version") or "",
+                         "backup_utc": record.get("backup_utc"), "scanned_utc": record.get("scanned_utc"),
+                         "verdict": record.get("verdict"), "found": len(record.get("found") or []),
+                         # Why a scan is incomplete or could not run, and what of the guest was
+                         # not mounted: without them the manager could say only "incomplete".
+                         "detail": str(record.get("detail") or "")[:400],
+                         "not_mounted": [str(x)[:200] for x in (record.get("not_mounted") or [])[:10]],
+                         "scan_kind": record.get("scan_kind", "full"), "full_scan_utc": full_scan_utc(record),
+                         "changed_files": record.get("changed_files"),
+                         "names": sorted({f.get("signature") for f in record.get("found") or []}),
+                         # Paths inside the backup, not contents: what an operator looks for.
+                         "files": [{"path": f.get("path"), "signature": f.get("signature"),
+                                    "check": checked.get(f.get("path"), {}).get("result", ""),
+                                    "sha256": checked.get(f.get("path"), {}).get("sha256", ""),
+                                    "bytes": checked.get(f.get("path"), {}).get("bytes", 0),
+                                    "signer": checked.get(f.get("path"), {}).get("signer", "")}
+                                   for f in (record.get("found") or [])[:20]],
+                         "allowed": len(record.get("allowed_findings") or []),
+                         "check": (record.get("check") or {}).get("summary", ""),
+                         "likely_false_positive": bool((record.get("check") or {}).get("likely_false_positive")),
+                         "signatures": record.get("signatures")})
+    VERDICTS.mkdir(parents=True, exist_ok=True)
+    os.chmod(VERDICTS, 0o755)  # noqa: S103 - verdicts the desk's menu reads; root writes
+    temporary = SUMMARY.with_suffix(".partial")
+    temporary.write_text(json.dumps({"desk": os.uname().nodename, "unfinished": unfinished(),
+                                     "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                     "signatures": signatures(), "freshclam": freshclam_state(),
+                                     # What the manager compares with its own (vmbackup.signatures).
+                                     "databases": databases(), "signed": signed(),
+                                     # Why the last batch could not scan at all ("" when it could).
+                                     "engine_problem": _read(engine_problem_path()).get("problem", ""),
+                                     # The weekly scan of the desk's own system (vmbackup-syscan).
+                                     "system_scan": system_scan(),
+                                     # The release it runs (install-desk.sh): the manager alarms
+                                     # on a desk left on an older one than its own.
+                                     "release": release(),
+                                     # Which repository shares are really mounted here: a site
+                                     # whose share is not is not being scanned, whatever old
+                                     # verdicts say (the manager's G3 phase 2 reads this).
+                                     "mounts": {mount.name: repository_mounted(mount.name)
+                                                for mount in sorted(REPO_ROOT.iterdir())
+                                                if mount.is_dir()} if REPO_ROOT.is_dir() else {},
+                                     "verdicts": verdicts}, indent=1) + "\n")
+    os.chmod(temporary, 0o644)
+    temporary.replace(SUMMARY)
+
+
+def release() -> Dict[str, str]:
+    """The release this desk was installed from (/etc/vmbackup-desk/release.json)."""
+    try:
+        data = json.loads(Path("/etc/vmbackup-desk/release.json").read_text())
+    except (OSError, ValueError):
+        return {"commit": "", "built_utc": ""}
+    return {"commit": str(data.get("commit") or ""), "built_utc": str(data.get("built_utc") or "")}
+
+
+def system_scan() -> Optional[Dict[str, Any]]:
+    """vmbackup-syscan's state (deploy/clamav), or None where it is not installed."""
+    if not SYSCAN.exists():
+        return None
+    try:
+        done = subprocess.run([str(SYSCAN), "state", "--json"], capture_output=True, text=True, timeout=60)
+        return json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def describe(record: Dict[str, Any]) -> str:
+    verdict = record.get("verdict")
+    if verdict == "infected":
+        names = ", ".join(sorted({f["signature"] for f in record.get("found") or []}))
+        return f"INFECTED: {len(record.get('found') or [])} file(s): {names}"
+    if verdict == "clean":
+        data = record.get("data_scanned")
+        return f"clean ({record.get('scanned_files')} files" + (f", {data})" if data else ")")
+    return f"{verdict}: {record.get('detail', '')[:120]}"
+
+
+def verdicts() -> List[Dict[str, Any]]:
+    return verdicts_list()
+
+
+def verdicts_list() -> List[Dict[str, Any]]:
+    found = []
+    for path in sorted(VERDICTS.glob("*/*.json")) if VERDICTS.is_dir() else []:
+        try:
+            found.append(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def resolve(target: str) -> Dict[str, Any]:
+    listed = runs()
+    path = Path(target)
+    if path.is_dir():
+        match = [r for r in listed if Path(r["run"]).resolve() == path.resolve()]
+    else:
+        match = sorted((r for r in listed if r["vm"] == target), key=lambda r: r.get("created_utc") or "")[-1:]
+    if not match:
+        die(f"no backup {target} on this workstation (vmbackup-browse list)")
+    return match[-1]
+
+
+def locked():
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(LOCK, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die("another scan is running")
+    return handle
+
+
+def progress_for(args):
+    """Where a command's progress goes: stderr with --json, so stdout is the JSON alone."""
+    return (lambda message: print(message, file=sys.stderr, flush=True)) if getattr(args, "json", False) else print
+
+
+def cmd_scan(args) -> None:
+    _lock = locked()
+    log = progress_for(args)
+    with engine(log=log):
+        record = scan(resolve(args.run), args.version or "", log=log, mode="full" if args.full else "auto")
+    print(json.dumps(record) if args.json else f"{record['vm']}: {describe(record)} ({record['seconds']}s)")
+    sys.exit(2 if record["verdict"] == "infected" else 0)
+
+
+def cmd_newest(args) -> None:
+    _lock = locked()
+    newest: Dict[str, Dict[str, Any]] = {}
+    for run in runs():
+        if (run.get("created_utc") or "") >= (newest.get(run["vm"], {}).get("created_utc") or ""):
+            newest[run["vm"]] = run
+    results = []
+    with engine(log=progress_for(args)):
+        problem = engine_check(log=progress_for(args))
+        engine_problem_path().parent.mkdir(parents=True, exist_ok=True)
+        engine_problem_path().write_text(json.dumps({"problem": problem,
+                                              "at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}))
+        if problem:
+            # No verdicts: a scan that could not read a file is no verdict on the backup.
+            write_summary()
+            die(f"nothing scanned: {problem}")
+        results = newest_batch(newest, args)
+    write_summary()                    # also when nothing was new: the manager sees the desk alive
+    if not results and not args.json:
+        print("every machine's newest backup already has a verdict")
+    sys.exit(2 if any(r["verdict"] == "infected" for r in results) else 0)
+
+
+def expected_seconds(run: Dict[str, Any], mode: str, history: List[Dict[str, Any]]) -> Optional[float]:
+    """How long this machine's scan should take, from its own past scans: the last
+    full scan's time when this one will be full, else the last scan's (a
+    changes-only scan costs what changed). Never scanned (or its verdicts gone with
+    its old backups): from the data the backup holds, at a cautious rate, so a small
+    project is not put behind a machine that takes all night (2026-12-01: four Docker
+    projects with no verdict left waited behind mail01 and were not reached).
+    ``None``: nothing known at all."""
+    timed = sorted((r for r in history if isinstance(r.get("seconds"), (int, float))),
+                   key=lambda r: r.get("scanned_utc") or "")
+    if not timed:
+        return size_estimate(run)
+    base = None if mode == "full" else baseline_for(run)
+    if base is None or full_due(base):
+        fulls = [r for r in timed if r.get("scan_kind", "full") == "full"]
+        if fulls:
+            return float(fulls[-1]["seconds"])
+        return float(max(r["seconds"] for r in timed))   # no full timed yet: the dearest
+    return float(timed[-1]["seconds"])
+
+
+#: The rate a machine with no scan history is guessed at: the slowest measured on
+#: the first real night (2026-12-01, archives through ratarmount), so a guess errs late.
+GUESS_BYTES_PER_SECOND = 5 * 1024 ** 2
+
+
+def size_estimate(run: Dict[str, Any]) -> Optional[float]:
+    """Seconds a never-scanned backup should take, from the data its manifest says it holds."""
+    try:
+        manifest = json.loads((Path(run["run"]) / "manifest.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    held = 0
+    for disk in manifest.get("disks") or []:
+        value = disk.get("bytes_stored", disk.get("bytes"))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            held += int(value)
+    return held / GUESS_BYTES_PER_SECOND if held else None
+
+
+def newest_batch(newest: Dict[str, Dict[str, Any]], args) -> List[Dict[str, Any]]:
+    """Scan each machine's newest backup that needs it - cheapest first, so one big
+    machine cannot hold every other verdict back (2026-10-14: mail01's
+    1.1 million files took hours, and game01, app01 and w11 waited behind
+    it). A machine never scanned is placed by the data its backup holds (size_estimate);
+    only one with nothing to go by goes last."""
+    planned = []
+    for vm, run in sorted(newest.items()):
+        mode = "auto"
+        if verdict_path(run["run"]).is_file():
+            record = json.loads(verdict_path(run["run"]).read_text())
+            # A scan that could not read everything is no verdict on the backup: it is
+            # tried again the next night (2026-11-29: computers with no newer backup
+            # kept an 'incomplete' from a night ClamAV could not run, until their
+            # weekly full). Otherwise scanned again only when its full scan is due, so a
+            # machine with no new backup still gets today's signatures weekly.
+            if record.get("verdict") in ("incomplete", "unscannable"):
+                mode = "auto"
+            elif not full_due(record):
+                continue
+            else:
+                mode = "full"
+        planned.append((vm, run, mode))
+    history: Dict[str, List[Dict[str, Any]]] = {}
+    for record in verdicts_list():
+        history.setdefault(str(record.get("vm") or ""), []).append(record)
+    estimates = {vm: expected_seconds(run, mode, history.get(vm, [])) for vm, run, mode in planned}
+    planned.sort(key=lambda item: (estimates[item[0]] is None, estimates[item[0]] or 0.0, item[0]))
+    if planned and not args.json:
+        print("order: " + ", ".join(f"{vm} (~{int(estimates[vm])}s)" if estimates[vm] is not None
+                                    else f"{vm} (never scanned)" for vm, _, _ in planned), flush=True)
+    results = []
+    until = _moment(getattr(args, "until", "") or "")
+    for vm, run, mode in planned:
+        if until is not None and datetime.now(timezone.utc) >= until:
+            # Production starts: what is left waits for the next window.
+            print(f"stopping: {getattr(args, 'until_reason', '') or 'the time given'} at {_iso(until)}; not scanned now: "
+                  + ", ".join(v for v, _, _ in planned[len(results):]), file=sys.stderr, flush=True)
+            break
+        record = scan(run, log=progress_for(args), mode=mode)
+        results.append(record)
+        print(json.dumps(record) if args.json else f"{vm}: {describe(record)} ({record['seconds']}s)", flush=True)
+    return results
+
+
+def cmd_list(args) -> None:
+    records = verdicts()
+    if args.json:
+        print(json.dumps(records))
+        return
+    for record in records:
+        print(f"{record['vm']:24} {Path(record['run']).name}{('-v' + record['version']) if record.get('version') else '':4} "
+              f"{record.get('scanned_utc', '')}  {describe(record)}")
+        checked = {f.get("path"): f for f in (record.get("check") or {}).get("files") or []}
+        for found in record.get("found") or []:
+            print(f"    {found.get('path')}\n        {found.get('signature')}"
+                  + (f"  -  {CHECK_TEXT.get(checked[found.get('path')]['result'], '')}"
+                     if found.get("path") in checked else ""))
+        if record.get("check"):
+            print(f"    checked {record['check'].get('checked_utc', '')}: {record['check'].get('summary', '')}")
+
+
+def from_sudo() -> bool:
+    """Run through sudo by the desk account, rather than by root itself (the
+    manager's key, a timer)? sudo always sets SUDO_USER; root's own commands do not."""
+    return bool(os.environ.get("SUDO_USER"))
+
+
+def cmd_start(args) -> None:
+    """Scan one backup in the background, as the menu's "Scan a backup" does: a
+    transient unit, so it outlives the menu and the session."""
+    run = resolve(args.run)
+    if args.version and not re.fullmatch(r"[A-Za-z0-9._:-]{1,80}", args.version):
+        die(f"not a version: {args.version!r}")
+    unit = "vmbackup-scan-menu"
+    if subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0:
+        die("a scan started from the menu is still running")
+    started = subprocess.run(["systemd-run", f"--unit={unit}", "--property=After=remote-fs.target",
+                              "--property=Nice=10", "/usr/local/bin/vmbackup-scan", "scan", run["run"]]
+                             + (["--version", args.version] if args.version else []), capture_output=True, text=True)
+    if started.returncode != 0:
+        die((started.stderr or started.stdout).strip()[-500:])
+    print(f"scanning {run['vm']} in the background ({unit})")
+
+
+def cmd_exchange(args) -> None:
+    """The fetch key's one command: take the manager's allow-list on stdin, apply
+    it, and print the summary. An empty stdin changes nothing."""
+    if from_sudo():
+        # The allow-list disarms the scanner for the files on it: it comes from the
+        # manager (root's forced command), never from someone at the desk.
+        die("exchange is the manager's command; it does not run through sudo")
+    asked = os.environ.get("SSH_ORIGINAL_COMMAND", "").split()
+    if len(asked) == 2 and asked[0] == "signatures":
+        cmd_signatures(asked[1])
+    text = sys.stdin.read(4 * 1024 * 1024)
+    try:
+        entries = parse_allowlist(text)
+    except ValueError as exc:
+        print(f"vmbackup-scan: refused the allow-list: {exc}", file=sys.stderr)
+        entries = None
+    if entries is not None and text.strip():
+        write_allowed_db(entries)
+        apply_allowlist(entries)
+        # When this desk may scan (the manager's windows): null, no window - the fixed
+        # time; no "scan" at all (a manager older than windows, or one that could not
+        # work it out this time), the window kept as it is.
+        try:
+            message = json.loads(text)
+            if isinstance(message, dict) and "scan" in message:
+                block = message["scan"]
+                write_scan_window(parse_scan_window(block) if block is not None else None)
+        except ValueError as exc:
+            print(f"vmbackup-scan: refused the scan window: {exc}", file=sys.stderr)
+    write_summary()
+    sys.stdout.write(SUMMARY.read_text())
+
+
+def _moment(stamp: str) -> Optional[datetime]:
+    """A UTC stamp as a datetime, or None (``_utc`` gives seconds)."""
+    try:
+        return datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_scan_window(block: Any) -> Dict[str, Any]:
+    """The manager's ``scan`` block: when this desk may scan. Refuse anything malformed."""
+    if not isinstance(block, dict) or not isinstance(block.get("ready"), bool):
+        raise ValueError("expected {\"ready\": true|false, \"start_utc\": ..., \"until_utc\": ...}")
+    start, until = _moment(block.get("start_utc", "")), _moment(block.get("until_utc", ""))
+    if start is None or until is None or until <= start:
+        raise ValueError(f"malformed window: {str(block)[:160]}")
+    return {"ready": block["ready"], "start_utc": _iso(start), "until_utc": _iso(until),
+            "why": re.sub(r"[^\w .,:;()+/'-]", "_", str(block.get("why") or ""))[:400]}
+
+
+def write_scan_window(window: Optional[Dict[str, Any]], now: Optional[datetime] = None) -> None:
+    """Keep what the manager said (None: it sets no window, the fixed time applies)."""
+    if window is None:
+        SCAN_WINDOW.unlink(missing_ok=True)
+        return
+    SCAN_WINDOW.parent.mkdir(parents=True, exist_ok=True)
+    temporary = SCAN_WINDOW.with_suffix(".partial")
+    temporary.write_text(json.dumps(dict(window, received_utc=_iso(now or datetime.now(timezone.utc)))))
+    temporary.replace(SCAN_WINDOW)
+
+
+def _read(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def scan_plan(now: datetime, window: Dict[str, Any], last: Dict[str, Any]) -> Dict[str, Any]:
+    """Whether the nightly run scans now: ``{"scan", "until", "key", "why"}``.
+
+    * No window from the manager (its sites have no production hours, or it is
+      older than windows): the fixed time, FIXED_SCAN on the desk's clock, once a day.
+    * A window said within WINDOW_FRESH_SECONDS: when the manager says ready, until
+      production starts; once per window.
+    * An older one: the manager has not been heard from, so its last window is
+      carried forward by whole days, and the scan starts halfway through it.
+    """
+    now = now.astimezone(timezone.utc)
+    start, until = _moment(window.get("start_utc", "")), _moment(window.get("until_utc", ""))
+    if start is None or until is None:
+        local = now.astimezone()
+        key = local.strftime("%Y-%m-%d")
+        due = (local.hour, local.minute) >= FIXED_SCAN
+        if not due:
+            return {"scan": False, "until": None, "key": key,
+                    "why": f"the fixed time {FIXED_SCAN[0]:02d}:{FIXED_SCAN[1]:02d} has not come"}
+        if last.get("key") == key and last.get("finished"):
+            return {"scan": False, "until": None, "key": key, "why": "today's scan is done"}
+        return {"scan": True, "until": None, "key": key, "why": "the fixed time (no window from the manager)"}
+    received = _moment(window.get("received_utc", "")) or start
+    ready = bool(window.get("ready"))
+    why = str(window.get("why") or "")
+    if (now - received).total_seconds() > WINDOW_FRESH_SECONDS:
+        days = max(0, -(-int((now - until).total_seconds()) // 86400))
+        start, until = start + timedelta(days=days), until + timedelta(days=days)
+        ready = now >= start + (until - start) / 2
+        why = "the manager not heard from since " + _iso(received) + "; its last window carried forward"
+    key = _iso(start)
+    if now >= until or now < start:
+        return {"scan": False, "until": until, "key": key, "why": f"outside the window ({key} to {_iso(until)})"}
+    if not ready:
+        return {"scan": False, "until": until, "key": key, "why": f"not ready: {why}"}
+    if last.get("key") == key and last.get("finished"):
+        return {"scan": False, "until": until, "key": key, "why": "this window's scan is done"}
+    return {"scan": True, "until": until, "key": key, "why": why or "ready"}
+
+
+def cmd_nightly(args) -> None:
+    """The timer's command, every 15 minutes: scan the newest backups when the
+    manager's window allows (scan_plan), and stop when production starts."""
+    import signal  # noqa: PLC0415
+
+    plan = scan_plan(datetime.now(timezone.utc), _read(SCAN_WINDOW), _read(NIGHTLY))
+    if not plan["scan"]:
+        if args.verbose:
+            print(f"not scanning now: {plan['why']}")
+        return
+    print(f"scanning: {plan['why']}" + (f"; stopping by {_iso(plan['until'])}" if plan["until"] else ""), flush=True)
+    argv = [sys.argv[0], "newest"] + (["--until", _iso(plan["until"]), "--until-reason", "production starts"]
+                                      if plan["until"] else [])
+    child = subprocess.Popen(argv, start_new_session=True)
+    timeout = (plan["until"] - datetime.now(timezone.utc)).total_seconds() if plan["until"] else None
+    stopped = False
+    try:
+        code = child.wait(timeout=max(1.0, timeout) if timeout is not None else None)
+    except subprocess.TimeoutExpired:
+        # Production starts: the scan running now stops and records nothing; that
+        # machine is scanned in the next window.
+        stopped = True
+        os.killpg(child.pid, signal.SIGTERM)
+        try:
+            code = child.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            code = child.wait()
+        print(f"stopped: production starts at {_iso(plan['until'])}; the rest waits for the next window",
+              file=sys.stderr, flush=True)
+    NIGHTLY.parent.mkdir(parents=True, exist_ok=True)
+    NIGHTLY.write_text(json.dumps({"key": plan["key"], "finished": not stopped and code in (0, 2),
+                                   "exit": code, "at_utc": _iso(datetime.now(timezone.utc))}))
+    write_summary()
+    sys.exit(2 if code == 2 else (0 if stopped or code == 0 else code))
+
+
+def cmd_check(args) -> None:
+    run = resolve(args.run)
+    path = verdict_path(run["run"], args.version or "")
+    if not path.is_file():
+        die(f"{run['vm']} {Path(run['run']).name} has not been scanned")
+    record = check(json.loads(path.read_text()), log=progress_for(args))
+    if args.json:
+        print(json.dumps(record["check"]))
+        return
+    print(f"{record['vm']}, backup {Path(record['run']).name}: {record['check']['summary']}\n")
+    for f in record["check"]["files"]:
+        who = f" ({f.get('signer')}, signed {f.get('signed_utc', '')[:10]})" if f.get("signer") else ""
+        print(f"{f['path']}\n    {f['signature']}\n    {CHECK_TEXT.get(f['result'], f['result'])}{who}\n"
+              + (f"    sha256 {f['sha256']}, {f['bytes']} bytes\n" if f.get("sha256") else ""))
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        # The program itself, not the interpreter: sudo allows this path, never python3.
+        os.execvp("sudo", ["sudo", os.path.abspath(sys.argv[0])] + sys.argv[1:])  # noqa: S606 - itself again, by sudo's rule
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("scan"); p.add_argument("run"); p.add_argument("--version", default="")
+    p.add_argument("--full", action="store_true", help="every file, not only what changed")
+    p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_scan)
+    p = sub.add_parser("newest"); p.add_argument("--json", action="store_true")
+    p.add_argument("--until", default="", help="start no machine after this UTC time (YYYY-MM-DDTHH:MM:SSZ)")
+    p.add_argument("--until-reason", default="", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_newest)
+    p = sub.add_parser("nightly", help="the timer's: scan the newest backups when the window allows")
+    p.add_argument("--verbose", action="store_true"); p.set_defaults(func=cmd_nightly)
+    p = sub.add_parser("list"); p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_list)
+    p = sub.add_parser("check", help="check an infected backup's files: genuine Microsoft files?")
+    p.add_argument("run"); p.add_argument("--version", default="")
+    p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_check)
+    p = sub.add_parser("start", help="scan one backup in the background (the menu's Scan a backup)")
+    p.add_argument("run"); p.add_argument("--version", default=""); p.set_defaults(func=cmd_start)
+    p = sub.add_parser("exchange", help="the manager's fetch: allow-list in on stdin, summary out")
+    p.set_defaults(func=cmd_exchange)
+    p = sub.add_parser("summary", help="write the summary the manager fetches")
+    p.set_defaults(func=lambda _a: write_summary())
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,78 @@
+#cloud-config
+# The restore workstation (docs/FILE-RESTORE.md): an Ubuntu desktop, reached by
+# RDP, that opens backup images read-only and lets a person browse their files.
+# Rendered by build-seed.sh; @...@ are filled in there.
+hostname: @HOSTNAME@
+fqdn: @HOSTNAME@.lab
+manage_etc_hosts: true
+timezone: UTC
+
+users:
+  - name: admin
+    gecos: Bootfact Operator Desktop administrator
+    groups: [sudo, adm]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: false
+    # The desktop (RDP) password; its plain text is kept 0600 on the manager.
+    passwd: "@PASSWORD_HASH@"
+    ssh_authorized_keys:
+      - "@SSH_KEY@"
+ssh_pwauth: false
+
+package_update: true
+package_upgrade: true
+packages:
+  # The desktop, over RDP.
+  - xfce4
+  - xfce4-terminal
+  - thunar
+  - gvfs-backends  # network shares in the file manager: how copied-out files leave the desk
+  - dbus-x11
+  - xrdp
+  - xorgxrdp
+  # Hyper-V guest services (shows the address to the host, clean shutdown).
+  - linux-cloud-tools-virtual
+  - linux-tools-virtual
+  # Opening backup images read-only.
+  - libguestfs-tools        # guestmount/guestfish/virt-copy-out: guest filesystems in a sandbox VM
+  - qemu-utils              # qemu-nbd --read-only for VHDX and raw
+  - nbdkit                  # serves a vSphere chain (full + incrementals) as one read-only disk
+  - nbdkit-plugin-python    # ... through vmbackup-chainview.py
+  - ntfs-3g
+  - libvshadow-utils        # vshadowmount: Windows' older versions (VSS stores) on a LUN
+  - dislocker               # BitLocker volumes, with their recovery key
+  - lvm2
+  - xfsprogs
+  - zstd                    # Docker archives, vzdump archives
+  - pipx                    # ratarmount (browse a tar.zst as a folder), installed by runcmd
+  - nfs-common              # the repositories, mounted read-only
+  - samba                   # vmbackup-recovery's temporary read-only share (its own services disabled)
+
+write_files:
+  - path: /home/admin/.xsession
+    owner: admin:admin
+    defer: true
+    permissions: "0644"
+    content: |
+      startxfce4
+  - path: /etc/motd
+    permissions: "0644"
+    content: |
+      Bootfact Operator Desktop (Bootfact Backup). Everything here opens backups READ-ONLY.
+      This machine can read every backup: treat it as the most sensitive box you have.
+
+runcmd:
+  # libguestfs builds its appliance from the host kernel, which Ubuntu makes root-only.
+  - for k in /boot/vmlinuz-*; do dpkg-statoverride --update --add root root 0644 "$k" || chmod 0644 "$k"; done
+  - adduser xrdp ssl-cert
+  - systemctl enable --now xrdp
+  - sudo -u admin pipx install ratarmount || true
+  - sudo -u admin pipx ensurepath || true
+  - mkdir -p /mnt/repo /mnt/browse /srv/scratch
+  - touch /var/lib/restore-workstation-ready
+
+power_state:
+  mode: reboot
+  message: operator desktop configured; rebooting into the updated kernel
+  condition: true

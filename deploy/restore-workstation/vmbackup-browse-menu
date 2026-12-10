@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+"""Open a backup from a menu, and see its files in the file manager.
+
+The restore workstation's front door (deploy/restore-workstation/README.md): a
+keyboard menu in a terminal, started from the desktop's "Bootfact Backup Tool"
+icon. The main menu is grouped (files, whole-computer recovery, malware) under
+heading rows; choosing a heading only shows the menu again.
+
+    Open a backup  ->  machine  ->  date (newest first)  [-> version, for a
+                       Windows computer]  ->  the file manager opens on it
+    Reopen ...     ->  the last five opened, one Enter each
+    Close backups  ->  tick what to close
+    Prepare computer recovery (Windows)  ->  computer -> date -> version: it is
+                       opened read-only and shared over SMB for a bare-metal
+                       restore (vmbackup-recovery), and the steps are shown
+    Open the scratch folder  ->  what was copied out (right-click a file in a
+                       backup: "Copy to scratch")
+    Fetch a backup from the offsite copies  ->  machine -> date: it is fetched
+                       from the bucket with the operator's own secrets key
+                       (.pfx), checked, and then listed under Open a backup as
+                       an offsite copy (vmbackup-offsite)
+
+Everything is done by `vmbackup-browse`, so the guarantees are its own: the
+repository is mounted read-only, every backup is opened read-only, a chain is
+served whole. This only asks which one, and tidies up after.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+BROWSE = Path("/mnt/browse")
+SCRATCH = Path("/srv/scratch/restored")
+RECENT = Path.home() / ".local" / "state" / "vmbackup-browse" / "recent.json"
+RECENT_KEEP = 5
+TITLE = "Bootfact Backup Tool (read-only)"
+KINDS = {"disk": "", "computer": "Windows computer", "archive": "container archive",
+         "linux": "Linux computer"}
+
+
+def whiptail(*args: str, height: int = 22, width: int = 92,
+             options: Tuple[str, ...] = ()) -> Tuple[int, str]:
+    """Run a whiptail dialog; return (exit code, what was chosen)."""
+    result = subprocess.run(["whiptail", "--title", TITLE, *options, *args[:1], *args[1:2],
+                             str(height), str(width), *args[2:]],
+                            stderr=subprocess.PIPE, text=True)
+    return result.returncode, result.stderr.strip()
+
+
+def message(text: str, height: int = 12) -> None:
+    whiptail("--msgbox", text, height=height)
+
+
+def menu(prompt: str, items: List[Tuple[str, str]], height: int = 22) -> Optional[str]:
+    if not items:
+        return None
+    code, chosen = whiptail("--menu", prompt, str(min(len(items), height - 8)),
+                            *[part for item in items for part in item], height=height)
+    return chosen if code == 0 else None
+
+
+def browse(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["vmbackup-browse", *args], capture_output=True, text=True)
+
+
+def local(stamp: Optional[str]) -> str:
+    """A run's UTC time in this machine's own time zone, labelled."""
+    try:
+        moment = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return str(stamp or "?")
+    return moment.strftime("%Y-%m-%d %H:%M %Z")
+
+
+def scan_verdicts() -> dict:
+    """(run, version) -> verdict record, from vmbackup-scan (empty when it is not installed)."""
+    try:
+        result = subprocess.run(["vmbackup-scan", "list", "--json"], capture_output=True, text=True)
+        records = json.loads(result.stdout) if result.returncode == 0 else []
+    except (OSError, ValueError):
+        records = []
+    return {(r.get("run"), r.get("version") or ""): r for r in records}
+
+
+VERDICTS: dict = {}
+
+
+def scan_label(run: dict, version: str = "") -> str:
+    record = VERDICTS.get((run["run"], version))
+    if not record:
+        return "  [not scanned]"
+    verdict = record.get("verdict")
+    when = local(record.get("scanned_utc")).split(" ")[0]
+    return {"clean": f"  [clean, scanned {when}]", "infected": f"  [INFECTED, scanned {when}]"}.get(
+        verdict, f"  [{verdict}, {when}]")
+
+
+def describe(run: dict) -> str:
+    if run["kind"] != "disk":
+        return KINDS.get(run["kind"], run["kind"])
+    if run.get("backup_type") == "incremental":
+        return f"incremental (full + {run['chain_length'] - 1} change set(s))"
+    if run.get("backup_type") == "full":
+        return "full"
+    return "complete image"
+
+
+def open_files(path: Path) -> None:
+    """The file manager on the opened backup, detached from this terminal."""
+    subprocess.Popen(["thunar", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def opened() -> List[Path]:
+    return sorted(p for p in BROWSE.iterdir() if p.is_dir()) if BROWSE.is_dir() else []
+
+
+def recovery(*args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["vmbackup-recovery", *args], capture_output=True, text=True)
+    except FileNotFoundError:                     # a desk installed before the helper existed
+        return subprocess.CompletedProcess(["vmbackup-recovery", *args], 127, "", "vmbackup-recovery is not installed")
+
+
+def recovery_state() -> dict:
+    result = recovery("status", "--json")
+    try:
+        return json.loads(result.stdout) if result.returncode == 0 else {}
+    except ValueError:
+        return {}
+
+
+def pick_backup(kinds: Tuple[str, ...], none_text: str) -> Optional[Tuple[dict, str]]:
+    """Machine -> backup (newest first) [-> version, for a Windows computer]."""
+    listing = browse("list", "--json")
+    if listing.returncode != 0:
+        message(f"Could not list the backups:\n\n{listing.stderr.strip()[-600:]}", height=16)
+        return None
+    runs = [r for r in json.loads(listing.stdout or "[]") if r["kind"] in kinds]
+    if not runs:
+        message(none_text)
+        return None
+    machines = {}
+    for run in runs:
+        machines.setdefault(run["vm"], []).append(run)
+    vm = menu("Which machine?" if len(kinds) > 1 else "Which computer?",
+              [(name, f"{len(items)} backup(s), newest {local(items[-1]['created_utc'])}"
+                      + (f"  [{KINDS[items[-1]['kind']]}]" if KINDS.get(items[-1]['kind']) else ""))
+               for name, items in sorted(machines.items(), key=lambda kv: kv[0].lower())])
+    if vm is None:
+        return None
+    choices = list(reversed(machines[vm]))           # newest first
+    VERDICTS.update(scan_verdicts())
+    # The offsite marker first: after the scan verdict it ran past the box (2026-10-19).
+    labels = [(str(i + 1), f"{local(r['created_utc'])}   "
+                           + ("OFFSITE  " if str(r["run"]).startswith(OFFSITE_MOUNT) else "")
+                           + f"{describe(r)}{scan_label(r)}")
+              for i, r in enumerate(choices)]
+    picked = menu(f"{vm}: which backup? (newest first)", labels)
+    if picked is None:
+        return None
+    run = choices[int(picked) - 1]
+    version = ""
+    if run["kind"] == "computer":
+        whiptail("--infobox", "Reading this computer's kept versions...", height=8, width=60)
+        found = browse("versions", run["run"], "--json")
+        if found.returncode != 0:
+            message(f"Could not read the versions:\n\n{found.stderr.strip()[-600:]}", height=16)
+            return None
+        versions = json.loads(found.stdout or "[]")
+        chosen = menu(f"{vm}: which version of this backup?",
+                      [(str(i + 1), v["label"] + (f"   (shadow copy of {v['created']})" if v.get("created") else ""))
+                       for i, v in enumerate(versions)])
+        if chosen is None:
+            return None
+        version = versions[int(chosen) - 1]["version"]
+    return run, version
+
+
+def open_backup() -> None:
+    picked = pick_backup(("disk", "computer", "linux", "archive"),
+                         "No backups are visible on this desktop.\n\nIs the repository mounted (/mnt/repo)?")
+    if picked:
+        do_open(*picked)
+
+
+def prepare_recovery() -> None:
+    """A Windows computer's backup, opened read-only and shared for a bare-metal restore."""
+    if recovery_state().get("active"):
+        message("A recovery share is already running.\n\nShow its steps, or stop it, from the main menu.")
+        return
+    picked = pick_backup(("computer", "linux"), "No computer backups are visible on this desktop.")
+    if not picked:
+        return
+    run, version = picked
+    if run["kind"] == "linux":
+        # A Linux computer's run is shared as it is (restore.sh is in it): nothing to open.
+        whiptail("--infobox", f"Sharing {run['vm']}, {local(run['created_utc'])}, read-only...",
+                 height=8, width=70)
+        shared = recovery("share", run["run"], "--json")
+        if shared.returncode != 0:
+            message(f"The share could not be started:\n\n{(shared.stderr or shared.stdout).strip()[-700:]}",
+                    height=18)
+            return
+        show_recovery_steps()
+        return
+    before = set(opened())
+    whiptail("--infobox", f"Opening {run['vm']}, {local(run['created_utc'])}, read-only,\n"
+             "and sharing it for recovery...", height=10, width=70)
+    result = browse(*(["open", run["run"]] + (["--version", version] if version else [])))
+    if result.returncode != 0:
+        message(f"It could not be opened:\n\n{(result.stderr or result.stdout).strip()[-700:]}", height=18)
+        return
+    new = [p for p in opened() if p not in before]
+    if not new:
+        message("It opened, but I cannot tell where (see /mnt/browse); nothing was shared.")
+        return
+    shared = recovery("share", str(new[0]), "--json")
+    if shared.returncode != 0:
+        browse("close", str(new[0]))
+        message(f"The share could not be started (the backup was closed again):\n\n"
+                f"{(shared.stderr or shared.stdout).strip()[-700:]}", height=18)
+        return
+    show_recovery_steps()
+
+
+def show_recovery_steps() -> None:
+    state = recovery_state()
+    if not state.get("active"):
+        message("No recovery share is running.")
+        return
+    # whiptail --textbox FILE HEIGHT WIDTH (the generic wrapper puts the size
+    # before the file), sized to the terminal: a box bigger than it is refused.
+    size = shutil.get_terminal_size((100, 40))
+    subprocess.run(["whiptail", "--title", "Recovery steps (select text with the mouse to copy)",
+                    "--scrolltext", "--textbox", state["procedure"],
+                    str(max(10, size.lines - 2)), str(max(60, size.columns - 2))])
+
+
+def scan_backup() -> None:
+    """Scan one backup for malware, in the background (a full system takes a while)."""
+    picked = pick_backup(("disk", "computer", "linux", "archive"), "No backups are visible on this desktop.")
+    if not picked:
+        return
+    run, version = picked
+    unit = "vmbackup-scan-menu"
+    if subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0:
+        message("A scan started from this menu is still running.\n\nSee Scan results when it is done.")
+        return
+    started = subprocess.run(["sudo", "-n", "/usr/local/bin/vmbackup-scan", "start", run["run"]]
+                             + (["--version", version] if version else []), capture_output=True, text=True)
+    if started.returncode != 0:
+        message(f"The scan could not be started:\n\n{(started.stderr or started.stdout).strip()[-500:]}", height=14)
+        return
+    message(f"Scanning {run['vm']} ({local(run['created_utc'])}) for malware in the background.\n\n"
+            "It opens the backup read-only, scans every file with ClamAV, and closes it.\n"
+            "A whole system takes from minutes to about an hour.\n\n"
+            "See Scan results; the backup lists show the verdict too.", height=16)
+
+
+def textbox(title: str, text: str) -> None:
+    """A long text in a scrolling box. whiptail reads it from a file: a private one,
+    made new (not a fixed name in /tmp, which another account on the desk could
+    have put there first), and removed after."""
+    with tempfile.NamedTemporaryFile("w", prefix="vmbackup-", suffix=".txt") as handle:
+        handle.write(text)
+        handle.flush()
+        size = shutil.get_terminal_size((100, 40))
+        subprocess.run(["whiptail", "--title", title, "--scrolltext", "--textbox", handle.name,
+                        str(max(10, size.lines - 2)), str(max(60, size.columns - 2))])
+
+
+def scan_results() -> None:
+    result = subprocess.run(["vmbackup-scan", "list"], capture_output=True, text=True)
+    text = result.stdout.strip() or "No backup has been scanned on this desktop yet."
+    running = subprocess.run(["systemctl", "is-active", "--quiet", "vmbackup-scan-menu"]).returncode == 0 or \
+        subprocess.run(["systemctl", "is-active", "--quiet", "vmbackup-scan"]).returncode == 0
+    textbox("Malware scans (ClamAV)", ("A scan is running now.\n\n" if running else "") + text + "\n")
+
+
+def check_finding() -> None:
+    """Is an INFECTED verdict real? Each flagged file's signature, checked against
+    Microsoft's own roots: genuine Microsoft files unchanged since signing are a
+    false positive of ClamAV's generic rules; anything else stays treated as real."""
+    infected = [r for r in scan_verdicts().values() if r.get("verdict") == "infected"]
+    if not infected:
+        message("No backup is marked INFECTED on this desktop.")
+        return
+    infected.sort(key=lambda r: r.get("scanned_utc") or "", reverse=True)
+    picked = menu("Which finding?", [
+        (str(i + 1), f"{r['vm']}  {local(r.get('backup_utc'))}  {len(r.get('found') or [])} file(s)"
+                     + ("  [checked]" if r.get("check") else ""))
+        for i, r in enumerate(infected)])
+    if picked is None:
+        return
+    record = infected[int(picked) - 1]
+    whiptail("--infobox", f"Checking the files in {record['vm']}'s backup (opened read-only)...", height=8, width=70)
+    done = subprocess.run(["sudo", "-n", "/usr/local/bin/vmbackup-scan", "check", record["run"]]
+                          + (["--version", record["version"]] if record.get("version") else []),
+                          capture_output=True, text=True)
+    text = (done.stdout.strip() if done.returncode == 0 else
+            f"The check could not run:\n\n{(done.stderr or done.stdout).strip()[-700:]}")
+    text += ("\n\nAll flagged files are genuine Microsoft files: tell an administrator, who can allow\n"
+             "them. Anything \"treat as real\": do not restore from this backup; tell an administrator."
+             if done.returncode == 0 else "")
+    textbox("Checking a malware finding", text + "\n")
+
+
+def stop_recovery() -> None:
+    state = recovery_state()
+    recovery("stop")
+    if state.get("opened") and state.get("kind") != "linux":
+        browse("close", state["opened"])
+    message(f"The recovery share is stopped and {Path(state.get('opened', '')).name or 'the backup'} is closed.")
+
+
+def do_open(run: dict, version: str = "") -> None:
+    """Open one run (and version), show its files, and remember it."""
+    vm = run["vm"]
+    before = set(opened())
+    whiptail("--infobox", f"Opening {vm}, {local(run['created_utc'])}, read-only...\n\n"
+             "This can take a minute.", height=10, width=70)
+    args = ["open", run["run"]] + (["--version", version] if version else [])
+    result = browse(*args)
+    if result.returncode != 0:
+        message(f"It could not be opened:\n\n{(result.stderr or result.stdout).strip()[-700:]}", height=18)
+        return
+    new = [p for p in opened() if p not in before]
+    where = new[0] if new else None
+    if where is not None:
+        open_files(where)
+    remember(run, version)
+    message(f"Opened read-only:\n\n  {where or '(see /mnt/browse)'}\n\n"
+            "The file manager shows it. To keep a file, right-click it and choose\n"
+            "Copy to scratch (it goes to /srv/scratch/restored).\n"
+            "When you are done, close it from this menu (Close backups).", height=16)
+
+
+def recent() -> list:
+    """The last backups opened here, newest first (a convenience; may be empty)."""
+    try:
+        entries = json.loads(RECENT.read_text())
+        return [e for e in entries if isinstance(e, dict) and e.get("run")][:RECENT_KEEP]
+    except (OSError, ValueError):
+        return []
+
+
+def remember(run: dict, version: str) -> None:
+    entry = dict(run, version=version)
+    entries = [entry] + [e for e in recent() if (e["run"], e.get("version", "")) != (run["run"], version)]
+    try:
+        RECENT.parent.mkdir(parents=True, exist_ok=True)
+        RECENT.write_text(json.dumps(entries[:RECENT_KEEP]))
+    except OSError:
+        pass
+
+
+def forget(run: str, version: str) -> None:
+    entries = [e for e in recent() if (e["run"], e.get("version", "")) != (run, version)]
+    try:
+        RECENT.write_text(json.dumps(entries))
+    except OSError:
+        pass
+
+
+def reopen(entry: dict) -> None:
+    """A recent backup: shown again if it is still open, opened again if not."""
+    version = entry.get("version", "")
+    run = str(entry["run"])
+    name = Path(run).parent.name + "-" + Path(run).name \
+        + ("-offsite" if run.startswith(OFFSITE_MOUNT) else "") + (f"-v{version}" if version else "")
+    if (BROWSE / name).is_dir() and os.path.ismount(BROWSE / name):
+        open_files(BROWSE / name)
+        return
+    # Asked of vmbackup-browse (root): the repositories are closed to this account
+    #, so looking at the run folder here is refused, and that is not "gone".
+    listing = browse("list", "--json")
+    try:
+        kept = {str(r.get("run")) for r in json.loads(listing.stdout or "[]")} if listing.returncode == 0 else None
+    except ValueError:
+        kept = None
+    if kept is not None and run not in kept:
+        forget(entry["run"], version)
+        message(f"That backup is no longer kept:\n\n  {entry['vm']}, {local(entry.get('created_utc'))}\n\n"
+                "It has been taken off the recent list.")
+        return
+    do_open(entry, version)
+
+
+def recent_label(entry: dict) -> str:
+    version = entry.get("version", "")
+    return (f"Reopen {entry['vm']}, {local(entry.get('created_utc'))}"
+            + (f", version {version}" if version else ""))
+
+
+def close_backups() -> None:
+    current = opened()
+    if not current:
+        message("Nothing is open.")
+        return
+    code, chosen = whiptail("--checklist", "Close which? (space to tick, Enter to confirm)",
+                            str(min(len(current), 12)),
+                            *[part for p in current for part in (p.name, "", "ON")], height=20)
+    if code != 0 or not chosen:
+        return
+    names = [name.strip('"') for name in chosen.split()]
+    shared = recovery_state()
+    if shared.get("active") and Path(shared.get("opened", "")).name in names:
+        recovery("stop")                              # the share holds the backup open
+    problems = []
+    for name in names:
+        result = browse("close", str(BROWSE / name))
+        if result.returncode != 0:
+            problems.append(f"{name}: {(result.stderr or result.stdout).strip()[-300:]}")
+    if problems:
+        message("Not everything closed:\n\n" + "\n".join(problems), height=18)
+    else:
+        message(f"Closed {len(names)} backup(s).")
+
+
+#: Where a fetched offsite copy is browsed from (vmbackup-offsite).
+OFFSITE_MOUNT = "/mnt/repo/offsite/"
+#: The B2 key the operator typed, kept for this menu session only.
+B2_KEY: dict = {}
+
+
+def offsite(*args: str, secrets: Optional[dict] = None, show: bool = False) -> subprocess.CompletedProcess:
+    """vmbackup-offsite (it re-runs itself through sudo); secrets on its standard input."""
+    data = json.dumps(secrets or {})
+    try:
+        if show:                                  # in this terminal, so its progress is seen
+            return subprocess.run(["vmbackup-offsite", *args], input=data, text=True)
+        return subprocess.run(["vmbackup-offsite", *args], input=data, capture_output=True, text=True)
+    except FileNotFoundError:                     # a desk installed before it existed
+        return subprocess.CompletedProcess(["vmbackup-offsite", *args], 127, "", "vmbackup-offsite is not installed")
+
+
+def offsite_state() -> dict:
+    result = offsite("status", "--json")
+    try:
+        return json.loads(result.stdout) if result.returncode == 0 else {}
+    except ValueError:
+        return {}
+
+
+def run_label_time(run: str) -> str:
+    """A run's name (20261018T040125Z) as the local time the rest of the menu shows."""
+    if len(run) == 16 and run[8] == "T":
+        return local(f"{run[0:4]}-{run[4:6]}-{run[6:8]}T{run[9:11]}:{run[11:13]}:{run[13:15]}Z")
+    return run
+
+
+def ask_b2_key() -> bool:
+    if B2_KEY:
+        return True
+    code, key_id = whiptail("--inputbox", "The bucket's read-only B2 key: its key ID\n"
+                            "(Backblaze: Application Keys; read-only, this bucket).", "", height=10)
+    if code != 0 or not key_id.strip():
+        return False
+    code, secret = whiptail("--passwordbox", "The same key's application key (secret):", height=9)
+    if code != 0 or not secret.strip():
+        return False
+    B2_KEY.update({"key_id": key_id.strip(), "secret": secret.strip()})
+    return True
+
+
+def find_pfx() -> List[Path]:
+    """The .pfx files the operator may have brought: in the home folder, or on a
+    drive shared from their own computer over RDP (thinclient_drives)."""
+    home = Path.home()
+    found = []
+    for pattern in ("*.pfx", "*/*.pfx", "*/*/*.pfx", "thinclient_drives/*/*/*.pfx",
+                    "thinclient_drives/*/*/*/*.pfx", "thinclient_drives/*/*/*/*/*.pfx"):
+        try:
+            found += [p for p in home.glob(pattern) if p.is_file()]
+        except OSError:
+            continue
+    return sorted(set(found))[:20]
+
+
+#: How the operator puts the .pfx on their clipboard, on their own Windows computer.
+PASTE_HOWTO = ("On your own computer, in PowerShell, in the folder holding the key:\n\n"
+               "  [Convert]::ToBase64String([IO.File]::ReadAllBytes(\"$PWD\\vmbackup-secrets.pfx\"), 'InsertLineBreaks') | Set-Clipboard\n\n"
+               "(or: certutil -encode vmbackup-secrets.pfx key.txt, and copy what is in key.txt).\n"
+               "Then paste it here (right-click, Paste) and press Enter on an empty line.\n")
+
+
+def read_line(fd: Optional[int] = None) -> str:
+    """One pasted line, however long. A terminal's line editing cuts a line at 4095
+    characters, and a .pfx in base64 on one line is longer; so the terminal is read
+    character by character (its echo kept), not a line at a time."""
+    import termios  # noqa: PLC0415
+
+    fd = sys.stdin.fileno() if fd is None else fd
+    try:
+        saved = termios.tcgetattr(fd)
+    except termios.error:                         # not a terminal: plain lines
+        return input()
+    raw = termios.tcgetattr(fd)
+    raw[3] &= ~termios.ICANON
+    raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
+    chars: List[str] = []
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, raw)
+        while True:
+            c = os.read(fd, 1).decode("ascii", "replace")
+            if c in ("\n", "\r", ""):
+                break
+            if c in ("\x7f", "\b"):
+                if chars:
+                    chars.pop()
+                continue
+            chars.append(c)
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+    return "".join(chars)
+
+
+def paste_pfx() -> Optional[str]:
+    """The .pfx pasted as base64 text: it never becomes a file on this desk."""
+    subprocess.run(["clear"])
+    print(PASTE_HOWTO)
+    lines: List[str] = []
+    while True:
+        try:
+            line = read_line().strip()
+        except EOFError:
+            break
+        if not line:
+            if lines:
+                break
+            continue
+        if line.startswith("-----"):              # certutil's BEGIN/END lines
+            if "END" in line and lines:
+                break
+            continue
+        lines.append(line)
+    text = "".join(lines)
+    try:
+        if len(base64.b64decode(text, validate=True)) < 500:
+            raise ValueError("too short")
+    except ValueError:
+        message("That was not a .pfx in base64 text. Nothing was kept.")
+        return None
+    return text
+
+
+def fetch_offsite() -> None:
+    state = offsite_state()
+    if not state.get("configured"):
+        message("This desk has no offsite copies configured (vmbackup-offsite).")
+        return
+    if not state.get("key_file") and not ask_b2_key():
+        return
+    whiptail("--infobox", "Reading the offsite bucket...", height=8, width=60)
+    listing = offsite("list", "--json", secrets=B2_KEY)
+    if listing.returncode != 0:
+        B2_KEY.clear()                            # a wrong key is asked for again
+        message(f"Could not read the bucket:\n\n{listing.stderr.strip()[-600:]}", height=16)
+        return
+    rows = json.loads(listing.stdout or "[]")
+    if not rows:
+        message("The bucket holds no copies for this desk's sites.")
+        return
+    machines: dict = {}
+    for row in rows:
+        machines.setdefault((row["site"], row["vm"]), []).append(row)
+    keys = sorted(machines, key=lambda k: (k[0], k[1].lower()))
+    picked = menu("Which machine? (offsite copies)",
+                  [(str(i + 1), f"{machines[(site, vm)][-1].get('name') or vm}  ({site}): "
+                                f"{len(machines[(site, vm)])} copy(ies), newest "
+                                f"{run_label_time(machines[(site, vm)][-1]['run'])}")
+                   for i, (site, vm) in enumerate(keys)])
+    if picked is None:
+        return
+    site, vm = keys[int(picked) - 1]
+    choices = list(reversed(machines[(site, vm)]))
+    picked = menu(f"{vm}: which backup? (newest first; an incremental brings its chain)",
+                  [(str(i + 1), f"{run_label_time(r['run'])}   {r['sealed_bytes'] / 2**30:.2f} GiB"
+                                + ("   (already here)" if r["fetched"] else ""))
+                   for i, r in enumerate(choices)])
+    if picked is None:
+        return
+    row = choices[int(picked) - 1]
+    if row["fetched"]:
+        message(f"{vm} {run_label_time(row['run'])} is already here: Open a backup, {vm}, "
+                "the one marked OFFSITE.")
+        return
+    candidates = find_pfx()
+    items = [("paste", "Paste it from your computer's clipboard (nothing is saved here)")]
+    items += [(str(i + 1), "File: " + str(p)[-74:]) for i, p in enumerate(candidates)] + [("type", "File: type the path")]
+    chosen = menu("The secrets key (.pfx) that opens the copies - you bring it each time:", items)
+    if chosen is None:
+        return
+    pfx: Optional[Path] = None
+    if chosen == "paste":
+        blob = paste_pfx()
+        if blob is None:
+            return
+    else:
+        if chosen == "type":
+            code, typed = whiptail("--inputbox", "Path to the .pfx:", str(Path.home()), height=9)
+            if code != 0 or not typed.strip():
+                return
+            pfx = Path(typed.strip())
+        else:
+            pfx = candidates[int(chosen) - 1]
+        try:
+            blob = base64.b64encode(pfx.read_bytes()).decode()
+        except OSError as exc:
+            message(f"Cannot read {pfx}: {exc}")
+            return
+    code, passphrase = whiptail("--passwordbox", "The key's passphrase:", height=9)
+    if code != 0:
+        return
+    code, _ = whiptail("--yesno", f"Fetch {vm} {run_label_time(row['run'])} from the offsite copies?\n\n"
+                       f"About {row['plain_bytes'] / 2**30:.1f} GiB of data (more if it needs its chain); "
+                       f"{state.get('free_bytes', 0) / 2**30:.0f} GiB free on the scratch disk. "
+                       "The key is opened in memory and removed when the fetch ends.", height=13)
+    if code != 0:
+        return
+    subprocess.run(["clear"])
+    result = offsite("fetch", site, vm, row["run"], show=True,
+                     secrets={**B2_KEY, "pfx": blob, "passphrase": passphrase})
+    del passphrase, blob
+    input("\n" + ("Done. " if result.returncode == 0 else "The fetch did not complete. ")
+          + "Press Enter to return to the menu.")
+    if pfx is not None and "thinclient_drives" not in pfx.parts:
+        code, _ = whiptail("--yesno", f"Remove {pfx} from this desk now (shredded)?\n\n"
+                           "The key belongs with its owner, not on the desk.", height=11)
+        if code == 0:
+            subprocess.run(["shred", "-u", "-z", str(pfx)], capture_output=True)
+
+
+def remove_offsite() -> None:
+    fetched = offsite_state().get("fetched") or []
+    if not fetched:
+        message("No offsite copies are fetched on this desk.")
+        return
+    machines: dict = {}
+    for row in fetched:
+        machines.setdefault((row["site"], row["vm"]), []).append(row["run"])
+    keys = sorted(machines)
+    picked = menu("Remove which machine's fetched copies?",
+                  [(str(i + 1), f"{vm}  ({site}): {len(machines[(site, vm)])} run(s)")
+                   for i, (site, vm) in enumerate(keys)])
+    if picked is None:
+        return
+    site, vm = keys[int(picked) - 1]
+    code, _ = whiptail("--yesno", f"Delete every fetched run of {vm} from this desk?\n\n"
+                       "The offsite copies themselves are not touched; close the backup first if it is open.",
+                       height=11)
+    if code != 0:
+        return
+    result = offsite("remove", site, vm)
+    message((result.stdout if result.returncode == 0 else result.stderr).strip()[-600:] or "Done.", height=12)
+
+
+def open_scratch() -> None:
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    open_files(SCRATCH)
+
+
+#: Width of the main menu's text, so no line runs past the box (92 wide).
+MAIN_TEXT_WIDTH = 72
+
+
+def heading(text: str) -> str:
+    """A heading row: a rule with the section's name in it (none: a plain rule).
+
+    "=", never "-": whiptail takes any argument starting with "-" for an option.
+    """
+    if not text:
+        return "=" * MAIN_TEXT_WIDTH
+    return f"== {text} " + "=" * max(3, MAIN_TEXT_WIDTH - len(text) - 4)
+
+
+def main_items(count: int, last: List[dict], sharing: bool,
+               offsite_fetched: Optional[int] = None, recovery: bool = True) -> List[Tuple[str, str]]:
+    """The main menu: what can be done, grouped under headings.
+
+    Whole-computer recovery is offered only where ``vmbackup-recovery`` is
+    installed (``recovery``): a desk for KVM and Docker sites has no computers to
+    recover, and no such tool.
+
+    Tags are internal (whiptail returns them; --notags hides them); a heading's
+    tag starts with "_" and does nothing when chosen. Never "-": whiptail takes
+    an argument starting with one for an option and refuses to start.
+    """
+    items: List[Tuple[str, str]] = [("_files", heading("Files"))]
+    items += [("open", "  Open a backup and browse its files")]
+    items += [(f"r{i + 1}", "  " + recent_label(e)) for i, e in enumerate(last)]
+    items += [("scratch", "  Open the scratch folder (files you copied out)"),
+              ("close", f"  Close backups ({count} open)")]
+    if recovery:
+        items += [("_recovery", heading("Whole-computer recovery"))]
+        items += ([("steps", "  Show the recovery steps (a computer is being shared)"),
+                   ("unshare", "  Stop the recovery share and close that backup")] if sharing else
+                  [("recover", "  Prepare computer recovery (Windows or Linux)")])
+    items += [("_malware", heading("Malware")),
+              ("scan", "  Scan a backup for malware (ClamAV)"),
+              ("results", "  Scan results"),
+              ("check", "  Check a malware finding (genuine Microsoft files?)")]
+    if offsite_fetched is not None:               # None: no offsite copies for this desk
+        items += [("_offsite", heading("Offsite copies (Backblaze B2)")),
+                  ("ofetch", "  Fetch a backup from the offsite copies")]
+        if offsite_fetched:
+            items += [("oremove", f"  Remove fetched offsite copies ({offsite_fetched} run(s) here)")]
+    items += [("_end", heading("")),
+              ("quit", "  Quit" + (" (open backups stay open)" if count else ""))]
+    return [(tag, text[:MAIN_TEXT_WIDTH]) for tag, text in items]
+
+
+def main_prompt(count: int, sharing: bool) -> str:
+    state = f"{count} backup(s) open" if count else "no backup open"
+    if sharing:
+        state += "; a computer is shared for recovery"
+    return f"Backups open read-only: nothing here can change them. Now: {state}."
+
+
+def main() -> int:
+    actions = {"open": open_backup, "close": close_backups, "scratch": open_scratch,
+               "scan": scan_backup, "results": scan_results, "check": check_finding,
+               "recover": prepare_recovery, "steps": show_recovery_steps,
+               "unshare": stop_recovery, "ofetch": fetch_offsite, "oremove": remove_offsite}
+    default = "open"
+    while True:
+        count = len(opened())
+        last = recent()
+        can_recover = shutil.which("vmbackup-recovery") is not None
+        sharing = can_recover and bool(recovery_state().get("active"))
+        held = offsite_state()
+        items = main_items(count, last, sharing,
+                           len(held.get("fetched") or []) if held.get("configured") else None,
+                           recovery=can_recover)
+        if default not in {tag for tag, _ in items}:
+            default = "open"
+        height = min(len(items) + 9, 30)
+        code, choice = whiptail("--menu", main_prompt(count, sharing), str(height - 8),
+                                *[part for item in items for part in item],
+                                height=height, options=("--notags", "--default-item", default))
+        if code != 0 and choice:
+            # Not a Cancel (that says nothing): whiptail refused to start. Say so
+            # and wait, rather than close the window on the operator.
+            print(f"The menu could not start: {choice}", file=sys.stderr)
+            input("Press Enter to close.")
+            return 1
+        if code != 0 or choice == "quit":
+            return 0
+        default = choice
+        if choice.startswith("_"):
+            continue                                  # a heading: nothing to do
+        if choice.startswith("r") and choice[1:].isdigit():
+            reopen(last[int(choice[1:]) - 1])
+        elif choice in actions:
+            actions[choice]()
+
+if __name__ == "__main__":
+    sys.exit(main())

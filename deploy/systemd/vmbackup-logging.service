@@ -1,0 +1,27 @@
+[Unit]
+Description=vmbackup: push each agent's log forwarding where its report differs from the setting
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# vmbackup.logforward: a logging-only bundle, signed with update-signing.key and
+# handed over with the update key - the same channel as a code update. Only where
+# log_forwarding is managed (config.yaml, or the Settings page); a failed push is
+# retried hourly.
+User=root
+Group=root
+Environment=VMBACKUP_CONFIG=/etc/vmbackup/config.yaml
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/vmbackup-venv/bin/vmbackup logging --apply
+TimeoutStartSec=3600
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ReadWritePaths=/var/lib/vmbackup
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

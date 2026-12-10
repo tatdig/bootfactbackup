@@ -1,0 +1,54 @@
+# The Operator Desktop for this Docker host's site (docs/DOCKER.md; written beside
+# compose.yaml by deploy/docker/add-desk.sh, and named in .env's COMPOSE_FILE so
+# every `docker compose --project-directory DIR` includes it).
+#
+# Docker's defaults, and nothing added (decided 2026-11-01): no capability, the
+# default AppArmor and seccomp profiles, no device - it reads every backup of the
+# site, so it gets no more than an ordinary container. No systemd (desk-supervise.py
+# runs its services) and no FUSE: a Docker backup's archives are unpacked into
+# desk-browse (opened) or desk-work (being scanned), not mounted. The agent's
+# repository is mounted read-only; the desk writes only to its own volumes.
+services:
+  desk:
+    image: bootfact-desk:${BOOTFACT_DESK_IMAGE:-local}
+    restart: unless-stopped
+    # Bootfact's own: the Docker agent never offers it as a project.
+    labels: { vmbackup.role: desk }
+    # desk-supervise.py runs vmbackup-release (open backups closed, a scan stopped;
+    # up to 120 s), then stops its services (15 s each): not Docker's 10 s.
+    stop_grace_period: 190s
+    hostname: bootfact-desk
+    environment:
+      TZ: ${TZ:-UTC}
+    # Its SSH alone: every desk is reached through an operator's tunnel key and the
+    # launcher the Agents page gives them; RDP listens on the desk's 127.0.0.1 only.
+    ports:
+      - "${BOOTFACT_DESK_SSH_PORT:-2222}:22"
+    volumes:
+      - ./desk:/etc/bootfact-desk:ro
+      - ${BOOTFACT_DESK_REPO:?add-desk.sh sets it}:/mnt/repo/${BOOTFACT_DESK_SITE:?add-desk.sh sets it}:ro
+      - desk-scratch:/srv/scratch
+      # Offsite fetches land here (vmbackup-offsite) and are opened from the same
+      # volume read-only, as a desk VM's bind mount does: no mount inside the container.
+      - desk-offsite:/srv/scratch/offsite
+      - desk-offsite:/mnt/repo/offsite:ro
+      - desk-browse:/mnt/browse
+      - desk-work:/run/vmbackup-scan
+      - desk-scans:/var/lib/vmbackup-scan
+      - desk-ssh:/etc/ssh
+      - desk-access:/etc/vmbackup-desk
+      - desk-clamav:/var/lib/clamav
+      - desk-home:/home/desk
+    networks:
+      bootfact:
+        ipv4_address: ${BOOTFACT_DESK_IP:-172.30.77.3}
+volumes:
+  desk-scratch: {}
+  desk-offsite: {}
+  desk-browse: {}
+  desk-work: {}
+  desk-scans: {}
+  desk-ssh: {}
+  desk-access: {}
+  desk-clamav: {}
+  desk-home: {}

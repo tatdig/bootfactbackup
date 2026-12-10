@@ -1,0 +1,52 @@
+# Bootfact Backup for KVM: an install's options, for
+#
+#   ./bootfact-kvm-install.sh --config install.conf --plan     check, change nothing
+#   ./bootfact-kvm-install.sh --config install.conf            install
+#
+# Each key is the option of the same name (docs/kvm/INSTALL.md), with "_" for "-".
+# An option also given on the command line wins over this file. Leave a key out for
+# its default. A file named here (bundle, admin_key, ca_file) is found beside this
+# file unless its path starts with "/". Plain "key: value" lines only: no nesting.
+
+bundle: bootfact-0.2.2.tgz
+
+# Where the agent keeps the backups (required): an NFS export, read-write for the
+# agent's address with root not squashed. None is kept on this host.
+backup_share: nas.example.org:/export/bootfact-backups
+
+# The LAN bridge for the VMs' first network card; without it, libvirt's NAT network.
+bridge: br0
+
+# With bridge, the manager's and the agent's fixed LAN addresses (both required:
+# the web interface is reached at the manager's, the NAS export names the agent's),
+# and the LAN's gateway.
+address: 192.0.2.50/24
+agent_address: 192.0.2.51/24
+gateway: 192.0.2.1
+# Or the agent's address reserved for it on the LAN's DHCP server, instead of the
+# two lines above: the reservation is for agent_mac, made before the install.
+# agent_reserved: 192.0.2.51
+# agent_mac: 52:54:00:12:34:56
+# Or the manager's address reserved for it on the DHCP server, instead of address:
+# manager_reserved: 192.0.2.50
+# manager_mac: 52:54:00:12:34:50
+# dns: [192.0.2.1, 9.9.9.9]       # default: the gateway
+
+# site: KVM-MAIN                    # default KVM-<host name>
+# timezone: Europe/London           # default: this host's
+# admin_key: admin.pub              # an SSH key for 'bootfact-admin' on the VMs
+# ca_file: our-ca.pem               # your organisation's CA certificates
+
+# desk: false                       # also make the Operator Desktop (needs bridge,
+# desk_address: 192.0.2.52/24       #   its fixed address, and the share's vmbackup
+#                                   #   folder exported read-only to that address)
+# desk_reserved: 192.0.2.52        # or its address reserved on the DHCP server
+# desk_mac: 52:54:00:12:34:57      #   for this MAC, instead of desk_address
+# desk_scratch: 50                  # its scratch disk in GiB (thin)
+
+# The manager's own backup, daily to an NFS export off this host. Both, or neither
+# (then keep a copy of the manager's VM disk instead):
+# manager_backup_share: nas.example.org:/export/bootfact-manager
+# manager_backup_recipient: manager-backup.pem   # a certificate; its key stays with you
+
+# unsigned: false                   # a development build, not a signed release

@@ -1,0 +1,18 @@
+[Unit]
+Description=Collect results from agents with a job in flight, every minute
+Documentation=file:/opt/vmbackup/README.md
+
+[Timer]
+OnBootSec=2min
+# Also from the timer's own start: enabled again without a reboot (an agent
+# reinstalled or updated), it had nothing to count from and never fired again -
+# the Docker agent claimed no job for a day and a half (2026-10-31).
+OnActiveSec=2min
+# The agents' job runners tick every minute too, so a result is never older than
+# about two minutes when the page shows it. With no job in flight a run reads the
+# database and dials nobody.
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

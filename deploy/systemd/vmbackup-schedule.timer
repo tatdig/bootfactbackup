@@ -1,0 +1,22 @@
+[Unit]
+Description=Check the site's capture schedule every five minutes
+Documentation=file:/opt/vmbackup/README.md
+
+[Timer]
+OnBootSec=5min
+# Also from the timer's own start: enabled again without a reboot (an agent
+# reinstalled or updated), it had nothing to count from and never fired again -
+# the Docker agent claimed no job for a day and a half (2026-10-31).
+OnActiveSec=5min
+# Five minutes is about how late a scheduled capture can be, and it costs
+# nothing: the command exits as soon as it has read the schedule and the newest
+# manifests unless a slot is actually due. Grace, not this interval, is what
+# decides whether a missed slot still runs.
+OnUnitActiveSec=5min
+Persistent=true
+# Not for this deployment's sake — one agent, one host — but so that a fleet of
+# agents with the same schedule does not all dial their hosts at the same second.
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

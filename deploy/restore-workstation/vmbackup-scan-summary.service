@@ -1,0 +1,6 @@
+[Unit]
+Description=Renew the malware-scan summary the manager fetches (verdicts, freshclam state)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vmbackup-scan summary

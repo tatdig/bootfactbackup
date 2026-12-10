@@ -1,0 +1,68 @@
+name: Feature request
+description: Something Bootfact Backup should do, or do differently
+title: "[Feature] "
+labels: ["feature request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Please **search the open requests first**: if yours is there, add a
+        comment or a 👍 there instead - how many people ask is what we weigh.
+        Issues are public: no passwords, addresses or logs.
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: The job you need done, not the feature you imagine - we may find another way to it.
+      placeholder: "We need to restore one file from a Windows VM without restoring the whole VM."
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What do you do today instead?
+      description: The workaround, or why there is none.
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Where does it matter?
+      multiple: true
+      options:
+        - Plain KVM (libvirt)
+        - VMware vSphere
+        - Hyper-V
+        - Proxmox
+        - Docker
+        - Windows or Linux computers
+        - The manager / web interface
+        - Everywhere
+    validations:
+      required: true
+  - type: dropdown
+    id: scale
+    attributes:
+      label: How many machines would it matter for?
+      options:
+        - 1-5
+        - 6-20
+        - 21-100
+        - More than 100
+    validations:
+      required: true
+  - type: dropdown
+    id: weight
+    attributes:
+      label: How much does it matter?
+      options:
+        - Nice to have
+        - The workaround costs us time every week
+        - It stops us using Bootfact for this
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Links, how another product does it, constraints we should know. Describe ideas in words, please - we do not take code or patches (CONTRIBUTING.md).

@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Fetch a backup from the offsite copies (G1, docs/OFFSITE.md) onto this desk.
+
+    vmbackup-offsite status [--json]           what is fetched here, and the room left
+    vmbackup-offsite list [--json]             the bucket's VMs and runs, for this desk's sites
+    vmbackup-offsite fetch SITE VM RUN         that run and the runs its chain needs
+    vmbackup-offsite remove SITE VM [RUN]      delete fetched runs (a VM's, or one run)
+
+Secrets come on standard input as one JSON object, never as arguments (they would
+show in the process list): ``key_id`` and ``secret`` (a read-only B2 key; without
+them /etc/vmbackup/offsite/b2-read.env, if an administrator put one there), and,
+for ``fetch``, ``pfx`` (the secrets key's .pfx, base64) and ``passphrase``. The
+private key is opened into /run (memory, never this disk) and shredded when the
+command ends, whatever happens; the operator brings it each time.
+
+The desk's sites only (restores are site-bound): /etc/vmbackup/offsite-desk.json,
+``{"endpoint", "bucket", "sites": [...]}``, and ``region`` where the store needs one. A run is fetched with its chain into
+a staging folder, checked against the index's digests and then against each run's
+own manifest (the capture-time digests and the chain identity), and only then
+moved to /srv/scratch/offsite/<SITE>/repository/<VM>/<RUN>, which is
+/mnt/repo/offsite read-only: from there the menu opens, scans and shares it like
+any other backup. Nothing that fails a check is kept.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, "/usr/local/lib/vmbackup/py")
+
+CONFIG = Path("/etc/vmbackup/offsite-desk.json")
+KEY_FILE = Path("/etc/vmbackup/offsite/b2-read.env")
+STORE = Path("/srv/scratch/offsite")
+STAGING = STORE / ".staging"
+MOUNT = Path("/mnt/repo/offsite")
+SECRETS = Path("/run/vmbackup-offsite")
+LOCK = Path("/run/vmbackup-offsite.lock")
+#: Room kept free on the scratch disk beyond what a fetch needs.
+MARGIN = 2 << 30
+
+
+def die(text: str, code: int = 1) -> None:
+    print(f"vmbackup-offsite: {text}", file=sys.stderr)
+    sys.exit(code)
+
+
+def say(text: str) -> None:
+    print(text, flush=True)
+
+
+def config() -> dict:
+    try:
+        data = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        die(f"no offsite configuration on this desk ({CONFIG}: {exc})")
+    if not str(data.get("endpoint") or "").startswith("https://") or not data.get("bucket") \
+            or not isinstance(data.get("sites"), list) or not data["sites"]:
+        die(f"{CONFIG} needs endpoint (https://), bucket and sites")
+    return data
+
+
+def secrets_in() -> dict:
+    if sys.stdin.isatty():
+        return {}
+    text = sys.stdin.read()
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except ValueError:
+        die("standard input is not a JSON object")
+    return data if isinstance(data, dict) else {}
+
+
+def bucket(cfg: dict, given: dict):
+    from vmbackup import s3lite
+
+    key_id, secret = str(given.get("key_id") or "").strip(), str(given.get("secret") or "").strip()
+    if not (key_id and secret) and KEY_FILE.is_file():
+        values = dict(line.split("=", 1) for line in KEY_FILE.read_text(encoding="utf-8").split() if "=" in line)
+        key_id, secret = values.get("KEY_ID", "").strip(), values.get("SECRET", "").strip()
+    if not (key_id and secret):
+        die("no bucket key: give key_id and secret (a read-only key for the bucket)")
+    return s3lite.S3(str(cfg["endpoint"]), str(cfg["bucket"]), key_id, secret, region=str(cfg.get("region") or ""))
+
+
+def free_bytes() -> int:
+    STORE.mkdir(parents=True, exist_ok=True)
+    stat = os.statvfs(STORE)
+    return stat.f_bavail * stat.f_frsize
+
+
+def fetched() -> list:
+    """Runs fetched here: (site, vm, run)."""
+    found = []
+    for manifest in sorted(STORE.glob("*/repository/*/*/manifest.json")):
+        run = manifest.parent
+        found.append((run.parent.parent.parent.name, run.parent.name, run.name))
+    return found
+
+
+def ensure_mount() -> None:
+    """/mnt/repo/offsite: the store, bound read-only."""
+    STORE.mkdir(parents=True, exist_ok=True)
+    os.chmod(STORE, 0o755)  # noqa: S103 - a mount point, bound read-only
+    MOUNT.mkdir(parents=True, exist_ok=True)
+    found = subprocess.run(["findmnt", "-n", "-o", "OPTIONS", str(MOUNT)], capture_output=True, text=True)
+    if found.returncode != 0:
+        subprocess.run(["mount", "--bind", str(STORE), str(MOUNT)], check=True)
+        found = subprocess.run(["findmnt", "-n", "-o", "OPTIONS", str(MOUNT)], capture_output=True, text=True)
+    if "ro" not in found.stdout.strip().split(","):
+        subprocess.run(["mount", "-o", "remount,bind,ro", str(MOUNT)], check=True)
+
+
+def in_use(path: Path) -> list:
+    """Processes or loop devices holding files under ``path``: an open backup."""
+    root = os.path.realpath(path) + os.sep
+    mount_root = os.path.realpath(MOUNT) + os.sep
+    holders = []
+    loops = subprocess.run(["losetup", "-l", "-n", "-O", "BACK-FILE"], capture_output=True, text=True).stdout
+    for line in loops.splitlines():
+        if line.strip().startswith((root, mount_root)):
+            holders.append(f"loop device on {line.strip()}")
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            for fd in (proc / "fd").iterdir():
+                target = os.readlink(fd)
+                if target.startswith((root, mount_root)):
+                    holders.append(f"process {proc.name} has {target}")
+                    break
+        except OSError:
+            continue
+    return holders
+
+
+def cmd_status(args) -> None:
+    rows = [{"site": s, "vm": v, "run": r} for s, v, r in fetched()]
+    if rows:
+        ensure_mount()                            # after a reboot, before the menu lists backups
+    state = {"fetched": rows, "free_bytes": free_bytes(), "store": str(STORE), "mount": str(MOUNT),
+             "configured": CONFIG.is_file(), "key_file": KEY_FILE.is_file()}
+    if args.json:
+        print(json.dumps(state))
+        return
+    for row in rows:
+        say(f"{row['site']:12} {row['vm']:24} {row['run']}")
+    say(f"{len(rows)} run(s) fetched; {state['free_bytes'] / 2**30:.0f} GiB free on the scratch disk")
+
+
+def cmd_list(args) -> None:
+    from vmbackup import offsite
+
+    cfg = config()
+    s3 = bucket(cfg, secrets_in())
+    have = set(fetched())
+    rows = []
+    for site in cfg["sites"]:
+        if not offsite.plain_name(site):
+            continue
+        objects = s3.list(f"{site}/")
+        sizes = {o["key"]: int(o["size"]) for o in objects}
+        vms = sorted({o["key"].split("/")[1] for o in objects if o["key"].count("/") >= 3})
+        for vm in vms:
+            if not offsite.plain_name(vm):
+                continue
+            for run, index in offsite.bucket_runs(s3, site, vm).items():
+                objs = index.get("objects") or []
+                rows.append({"site": site, "vm": vm, "name": str(index.get("vm") or vm), "run": run,
+                             "copied_utc": index.get("copied_utc"),
+                             "retain_until_utc": index.get("retain_until_utc"),
+                             "sealed_bytes": sum(sizes.get(o.get("key"), 0) for o in objs),
+                             "plain_bytes": sum(int(o.get("plain_bytes") or 0) for o in objs),
+                             "fetched": (site, vm, run) in have})
+    if args.json:
+        print(json.dumps(rows))
+        return
+    for row in rows:
+        say(f"{row['site']:12} {row['vm']:24} {row['run']}  {row['sealed_bytes'] / 2**30:6.2f} GiB"
+            + ("  (fetched)" if row["fetched"] else ""))
+
+
+def private_key(given: dict) -> Path:
+    """The .pfx opened into /run (memory); the caller shreds it."""
+    blob = str(given.get("pfx") or "")
+    if not blob:
+        die("no private key: give pfx (the secrets key's .pfx, base64) and its passphrase")
+    try:
+        pfx = base64.b64decode(blob, validate=True)
+    except ValueError:
+        die("pfx is not base64")
+    SECRETS.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(SECRETS, 0o700)
+    work = Path(tempfile.mkdtemp(dir=SECRETS))
+    (work / "key.pfx").write_bytes(pfx)
+    pem = work / "key.pem"
+    passphrase = str(given.get("passphrase") or "") + "\n"
+    for extra in ([], ["-legacy"]):
+        opened = subprocess.run(["openssl", "pkcs12", "-in", str(work / "key.pfx"), "-nocerts", "-nodes",
+                                 "-passin", "stdin", "-out", str(pem), *extra],
+                                input=passphrase, capture_output=True, text=True)
+        if opened.returncode == 0 and pem.is_file() and "PRIVATE KEY" in pem.read_text(errors="replace"):
+            return pem
+    shred(work)
+    die("the .pfx did not open: wrong passphrase, or not the secrets key")
+
+
+def shred(folder: Path) -> None:
+    for item in folder.glob("*"):
+        subprocess.run(["shred", "-u", "-z", str(item)], capture_output=True)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def cmd_fetch(args) -> None:
+    from vmbackup import offsite
+
+    cfg = config()
+    if args.site not in cfg["sites"]:
+        die(f"{args.site} is not this desk's site ({', '.join(cfg['sites'])}): restores are site-bound")
+    if not (offsite.plain_name(args.vm) and offsite.RUN_NAME.match(args.run)):
+        die("refusing those names")
+    given = secrets_in()
+    s3 = bucket(cfg, given)
+    LOCK.touch()
+    with open(LOCK) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            die("another fetch is running")
+        say(f"Reading {args.site}/{args.vm} in {cfg['bucket']}...")
+        indexes = offsite.bucket_runs(s3, args.site, args.vm)
+        if args.run not in indexes:
+            die(f"{args.run} is not in the bucket for {args.vm}")
+        sizes = {o["key"]: int(o["size"]) for o in s3.list(f"{args.site}/{args.vm}/")}
+        home = STORE / args.site / "repository" / args.vm
+        stage = STAGING / args.site / args.vm
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir(parents=True)
+        pem = private_key(given)
+        try:
+            def folder(run: str) -> Path:
+                return home / run if (home / run / "manifest.json").is_file() else stage / run
+
+            def manifest(run: str) -> dict:
+                if not (folder(run) / "manifest.json").is_file():
+                    objs = indexes[run].get("objects") or []
+                    sealed = sum(sizes.get(o.get("key"), 0) for o in objs)
+                    need = int(sum(int(o.get("plain_bytes") or 0) for o in objs) * 1.05) \
+                        + max([sizes.get(o.get("key"), 0) for o in objs] or [0]) + MARGIN
+                    if free_bytes() < need:
+                        raise offsite.OffsiteError(
+                            f"{run} needs about {need / 2**30:.1f} GiB on the scratch disk, "
+                            f"{free_bytes() / 2**30:.1f} GiB is free")
+                    say(f"Fetching {run} ({sealed / 2**20:.0f} MiB)...")
+                    offsite.restore_run(s3, args.site, args.vm, run, stage / run, str(pem),
+                                        index=indexes[run], sizes=sizes, scratch=STAGING, log=say)
+                else:
+                    say(f"{run} is already here")
+                return json.loads((folder(run) / "manifest.json").read_text(encoding="utf-8-sig"))
+
+            chain = offsite.chain_runs(indexes, args.run, manifest)
+        except offsite.OffsiteError as exc:
+            shutil.rmtree(stage, ignore_errors=True)
+            die(str(exc))
+        finally:
+            shred(pem.parent)
+        say(f"Checking {len(chain)} run(s) against their manifests...")
+        results = offsite.verify_runs({run: folder(run) for run in chain})
+        for result in results:
+            for disk in result["disks"]:
+                say(f"  {'ok  ' if disk['ok'] else 'FAIL'} {result['run']} {disk['image']}: "
+                    f"{disk['digest'][:16]} (recorded {disk['recorded'][:16]})")
+            if result["chain_ok"] is not None:
+                say(f"  {'ok  ' if result['chain_ok'] else 'FAIL'} {result['run']} chain identity")
+        if not all(r["ok"] for r in results):
+            shutil.rmtree(stage, ignore_errors=True)
+            die("a disk did not match its manifest; nothing was kept")
+        home.mkdir(parents=True, exist_ok=True)
+        for run in chain:
+            if (stage / run).is_dir():
+                (stage / run).rename(home / run)
+        shutil.rmtree(stage, ignore_errors=True)
+        ensure_mount()
+        say(f"Fetched and checked: {args.vm} {args.run} ({len(chain)} run(s) in its chain). "
+            f"Open it from the menu: Open a backup, {args.vm}, the one marked OFFSITE.")
+
+
+def cmd_remove(args) -> None:
+    from vmbackup import offsite
+
+    if not (offsite.plain_name(args.site) and offsite.plain_name(args.vm)) \
+            or (args.run and not offsite.RUN_NAME.match(args.run)):
+        die("refusing those names")
+    home = STORE / args.site / "repository" / args.vm
+    target = home / args.run if args.run else home
+    if not target.is_dir():
+        die(f"nothing fetched at {target}")
+    busy = in_use(target)
+    if busy:
+        die("still open - close it in the menu first: " + "; ".join(busy[:3]))
+    shutil.rmtree(target)
+    if not args.run or not any(home.iterdir()):
+        shutil.rmtree(home, ignore_errors=True)
+    say(f"Removed {args.site} {args.vm} {args.run or '(every run)'}; "
+        f"{free_bytes() / 2**30:.0f} GiB free on the scratch disk")
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        # The program itself, not the interpreter: sudo allows this path, never python3.
+        os.execvp("sudo", ["sudo", os.path.abspath(sys.argv[0])] + sys.argv[1:])  # noqa: S606 - itself again, by sudo's rule
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("status"); p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_status)
+    p = sub.add_parser("list"); p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_list)
+    p = sub.add_parser("fetch"); p.add_argument("site"); p.add_argument("vm"); p.add_argument("run")
+    p.set_defaults(func=cmd_fetch)
+    p = sub.add_parser("remove"); p.add_argument("site"); p.add_argument("vm"); p.add_argument("run", nargs="?")
+    p.set_defaults(func=cmd_remove)
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        die("stopped")
+    except Exception as exc:  # noqa: BLE001 - one line for the menu, not a traceback
+        die(f"{type(exc).__name__}: {exc}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,851 @@
+#!/usr/bin/env python3
+"""Open a stored backup read-only on the restore workstation, and close it again.
+
+    vmbackup-browse list [VM]              runs under /mnt/repo, newest last
+    vmbackup-browse open RUN [--into DIR]  mount a run's disks under /mnt/browse
+    vmbackup-browse versions COMPUTER      a Windows computer's kept versions
+    vmbackup-browse open COMPUTER --version N   one of those older versions
+    vmbackup-browse close [DIR | NAME]     unmount one, every backup of NAME, or (default) everything
+
+RUN is a run directory (the one holding manifest.json), or ``VM`` for its
+newest run. Every disk of the guest is attached to one libguestfs appliance, so
+volume groups that span disks assemble, and the guest's filesystems appear under
+``/mnt/browse/<vm>-<run>/`` as the guest saw them.
+
+Guardrails, all deliberate:
+
+* read-only twice over: the repository is an ``ro`` NFS mount, and the image is
+  attached with ``guestmount --ro`` (libguestfs refuses writes to the disk);
+* the format is always named, never guessed: a raw disk whose first bytes look
+  like a qcow2 header could otherwise be opened as one, with a "backing file"
+  on this machine. A non-raw image that names a backing file is refused;
+* the EFI-variables and TPM disks are not filesystems and are left out;
+* the guest's own permissions do not apply under the mount (guestmount does not
+  emulate them): anyone with a session here reads everything the run holds;
+* a vSphere incremental is opened as its whole chain — the full and every delta
+  to it, followed through ``parent_image`` — served read-only by nbdkit through
+  ``vmbackup-chainview.py``, which applies the restore's own rule (the newest
+  non-zero 4 KiB block wins); a chain with a missing link is refused;
+* a computer's run (``wbadmin-iscsi``) is opened layer by layer — LUN, its
+  VMBACKUP volume, the newest backup's VHDX images, their NTFS volumes — all
+  read-only, with C: linked as ``C``; close undoes exactly those layers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import List, Tuple
+
+REPOS = Path("/mnt/repo")
+#: Serves a vSphere chain (full + incrementals) as one read-only disk.
+CHAINVIEW = Path("/usr/local/lib/vmbackup/vmbackup-chainview.py")
+BROWSE = Path("/mnt/browse")
+FORMATS = {".raw": "raw", ".img": "raw", ".vhdx": "vhdx"}
+NOT_FILESYSTEMS = ("efidisk", "tpmstate")
+
+
+def die(message: str) -> None:
+    print(f"vmbackup-browse: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+#: Where a backup may be opened and closed: the desk's own browse folder, and the
+#: scanner's work folder. This runs as root for the desk account (sudo), so a
+#: mount point anywhere else - over /etc, say - would make that account root.
+PLACES = (BROWSE, Path("/run/vmbackup-scan"))
+
+
+def placed(target: str) -> Path:
+    """``target`` as a folder directly in one of PLACES, or die."""
+    path = Path(os.path.abspath(target))
+    if path.name in ("", ".", "..") or path.is_symlink() or \
+            Path(os.path.realpath(path.parent)) not in [Path(os.path.realpath(p)) for p in PLACES]:
+        die(f"{target}: backups are opened and closed only in {' or '.join(str(p) for p in PLACES)}")
+    return path
+
+
+def in_repository(path: Path) -> bool:
+    """Is ``path`` inside the repositories (read-only here, so its manifests are the agents')?"""
+    real, root = os.path.realpath(path), os.path.realpath(REPOS)
+    return real == root or real.startswith(root + os.sep)
+
+
+def runs():
+    """Every run under the repositories: (vm, run dir, manifest)."""
+    found = []
+    # /mnt/repo/<share>/repository/... or /mnt/repo/<share>/<folder>/repository/...
+    for pattern in ("*/repository/*/*/manifest.json", "*/*/repository/*/*/manifest.json"):
+        for manifest in REPOS.glob(pattern):
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            # The VM's real name is its manifest's: the folder is vm_folder(name),
+            # which differs for a name with spaces or other characters.
+            found.append((str(data.get("vm") or manifest.parent.parent.name), manifest.parent, data))
+    return sorted(found, key=lambda r: (r[0], str(r[2].get("created_utc") or ""), r[1].name))
+
+
+def opened_name(run: Path) -> str:
+    """The folder a run opens to: VM-RUN, and -offsite for a copy fetched from the
+    offsite bucket (vmbackup-offsite), so it is told apart from the site's own copy
+    of the same run, and both can be open at once."""
+    offsite = REPOS / "offsite"
+    name = f"{run.parent.name}-{run.name}"
+    return name + "-offsite" if os.path.realpath(run).startswith(os.path.realpath(offsite) + os.sep) else name
+
+
+def resolve(target: str):
+    path = Path(target)
+    if (path / "manifest.json").is_file():
+        # Only a run in the repositories: a manifest made elsewhere could name any
+        # file, this desk's own disks included, as a disk image to open as root.
+        if not in_repository(path):
+            die(f"{target}: not in the repositories ({REPOS})")
+        return path, json.loads((path / "manifest.json").read_text(encoding="utf-8-sig"))
+    matches = [r for r in runs() if r[0] == target]
+    if not matches:
+        die(f"{target}: not a run directory, and no VM of that name under {REPOS}")
+    return matches[-1][1], matches[-1][2]
+
+
+def image_format(image: Path) -> str:
+    fmt = FORMATS.get(image.suffix.lower())
+    if fmt is None:
+        die(f"{image.name}: not a disk image this opens ({', '.join(FORMATS)})")
+    if fmt != "raw":
+        info = json.loads(subprocess.run(
+            ["qemu-img", "info", "--output=json", "-f", fmt, str(image)],
+            check=True, capture_output=True, text=True).stdout)
+        if info.get("backing-filename") or info.get("full-backing-filename"):
+            die(f"{image.name} names a backing file ({info.get('backing-filename')}); refusing")
+    return fmt
+
+
+def run_kind(data: dict) -> str:
+    source = str(data.get("source") or "")
+    if source == "linux-ssh":
+        return "linux"                  # a Linux computer's layout + filesystem archives
+    return "computer" if source == "wbadmin-iscsi" else "archive" if source == "docker" else "disk"
+
+
+def cmd_list(args) -> None:
+    if args.json:
+        # For the desktop menu (vmbackup-browse-menu): every run, with what it is.
+        rows = []
+        for vm, run, data in runs():
+            if args.vm and vm != args.vm:
+                continue
+            disks = [d for d in data.get("disks") or []
+                     if not str(d.get("key") or "").startswith(NOT_FILESYSTEMS)]
+            chain = data.get("chain")
+            rows.append({"vm": vm, "run": str(run), "created_utc": data.get("created_utc"),
+                         "hypervisor": data.get("hypervisor"), "kind": run_kind(data),
+                         "backup_type": data.get("backup_type") or (disks[0].get("backup_type") if disks else None),
+                         "chain_length": len(chain) if isinstance(chain, list) and chain else 1,
+                         "disks": len(disks)})
+        print(json.dumps(rows))
+        return
+    for vm, run, data in runs():
+        if args.vm and vm != args.vm:
+            continue
+        disks = ", ".join(str(d.get("key")) for d in data.get("disks") or [])
+        print(f"{vm:24} {str(data.get('created_utc') or '?'):22} {run}  [{data.get('hypervisor') or '?'}: {disks}]")
+
+
+STATE = Path("/run/vmbackup-browse")
+
+
+def sh(*command: str) -> str:
+    result = subprocess.run(list(command), capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"{' '.join(command)}: {(result.stderr or result.stdout).strip()[-300:]}")
+    return result.stdout
+
+
+def server_alive(pidfile: str) -> bool:
+    try:
+        os.kill(int(Path(pidfile).read_text().strip()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def dead(path) -> bool:
+    """A FUSE mount whose process has gone ("Transport endpoint is not connected"):
+    still mounted, but nothing can read it, not even its own folder."""
+    try:
+        os.stat(path)
+    except OSError as exc:
+        return exc.errno == 107        # ENOTCONN
+    return False
+
+
+def released(kind: str, what: str) -> bool:
+    if kind == "extract":
+        return not os.path.exists(what)
+    if kind in ("mount", "fuse", "guestmount"):
+        return not os.path.ismount(what) and not dead(what)
+    if kind == "server":
+        return not server_alive(what)
+    if kind == "nbd":
+        size = Path(f"/sys/block/{Path(what).name}/size")
+        return not size.exists() or size.read_text().strip() == "0"
+    return subprocess.run(["losetup", what], capture_output=True).returncode != 0
+
+
+def holders(device: str) -> List[str]:
+    """Where anything else has mounted a device or its partitions."""
+    out = subprocess.run(["lsblk", "-lnpo", "MOUNTPOINT", device], capture_output=True, text=True).stdout
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def unwind(steps) -> List[str]:
+    """Undo recorded steps, newest first; return what could not be released.
+
+    Keeps going past a failure, and checks each step really let go rather than
+    trusting the exit code: a device something else holds stays attached.
+    """
+    left = []
+    for kind, what in reversed(steps):
+        if kind == "extract":
+            # An archive unpacked where FUSE is not offered (the Docker desk):
+            # closing it is deleting the copy.
+            shutil.rmtree(what, ignore_errors=True)
+        elif kind == "server":
+            # A chain's nbdkit, stopped only after the guestmount on it is gone;
+            # its socket goes with it (the pidfile once the process has gone).
+            try:
+                os.kill(int(Path(what).read_text().strip()), 15)
+            except (OSError, ValueError):
+                pass
+            Path(what).with_suffix(".sock").unlink(missing_ok=True)
+        else:
+            command = {"mount": ["umount", what], "nbd": ["qemu-nbd", "-d", what],
+                       "loop": ["losetup", "-d", what], "fuse": ["fusermount", "-u", what],
+                       "guestmount": ["guestunmount", what]}[kind]
+            subprocess.run(command, capture_output=True)
+            if kind in ("fuse", "guestmount") and dead(what):
+                # Its process is gone, so nothing answers fusermount: detach it lazily.
+                subprocess.run(["umount", "-l", what], capture_output=True)
+        # Detaching finishes after the command returns (qemu-nbd -d measured on
+        # ACME-RESTORE: a check right away saw the device still attached).
+        for _ in range(20):
+            if released(kind, what):
+                break
+            time.sleep(0.5)
+        if kind == "server" and released(kind, what):
+            Path(what).unlink(missing_ok=True)
+        if not released(kind, what):
+            held = ", ".join(holders(what)) if kind in ("nbd", "loop") else ""
+            left.append([kind, what] if not held else [kind, what, held])
+    return left
+
+
+def free_nbd() -> str:
+    for index in range(16):
+        size = Path(f"/sys/block/nbd{index}/size")
+        if size.exists() and size.read_text().strip() == "0":
+            return f"/dev/nbd{index}"
+    die("no free /dev/nbdN to attach an image to")
+
+
+def ntfs_partitions(device: str):
+    out = sh("lsblk", "-lnpo", "NAME,FSTYPE,LABEL,SIZE", device)
+    return [line.split(None, 3) for line in out.splitlines() if " ntfs" in line]
+
+
+def shadow_stores(partition: str):
+    """The backup volume's shadow copies: [(store number, creation time)], oldest first.
+
+    Windows Server Backup keeps each older version of a computer's backup as a
+    shadow copy of the volume it writes to; the live volume is the newest.
+    """
+    out = subprocess.run(["vshadowinfo", partition], capture_output=True, text=True).stdout
+    stores, current = [], None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Store:"):
+            current = int(line.split(":", 1)[1])
+        elif current is not None and line.startswith("Creation time"):
+            stores.append((current, line.split(":", 1)[1].strip()))
+            current = None
+    return stores
+
+
+def attach_lun(run: Path, data: dict, steps: list) -> str:
+    """Attach the run's LUN read-only; return its VMBACKUP partition."""
+    repo = next(p for p in run.parents if p.parent == REPOS)
+    lun = (run / str((data.get("disks") or [{}])[0].get("image") or "")).resolve()
+    if repo.resolve() not in lun.parents or not lun.is_file():
+        raise RuntimeError(f"the LUN {lun} is not a file inside {repo}")
+    subprocess.run(["modprobe", "nbd", "max_part=16"], capture_output=True)
+    loop = sh("losetup", "-r", "-P", "-f", "--show", str(lun)).strip()
+    steps.append(("loop", loop))
+    subprocess.run(["udevadm", "settle"], capture_output=True)
+    volume = next((p for p in ntfs_partitions(loop) if len(p) > 2 and p[2] == "VMBACKUP"), None)
+    if volume is None:
+        raise RuntimeError("the LUN has no NTFS volume labelled VMBACKUP")
+    return volume[0]
+
+
+def open_backup(volume_dir: Path, pc: str, into: Path, steps: list) -> str:
+    """Open the newest "Backup <date>" on a mounted backup volume; return its name."""
+    backups = sorted((volume_dir / "WindowsImageBackup" / pc).glob("Backup *"))
+    if not backups:
+        raise RuntimeError(f"no 'Backup <date>' folder for {pc} on that volume")
+    newest = backups[-1]
+    for vhdx in sorted(newest.glob("*.vhdx")):
+        image_format(vhdx)  # refuses a VHDX that names a parent
+        nbd = free_nbd()
+        sh("qemu-nbd", "--read-only", "-f", "vhdx", "-c", nbd, str(vhdx))
+        steps.append(("nbd", nbd))
+        subprocess.run(["udevadm", "settle"], capture_output=True)
+        for number, part in enumerate(ntfs_partitions(nbd), 1):
+            target = into / f"{vhdx.stem[:8]}-{number}"
+            target.mkdir(parents=True, exist_ok=True)
+            sh("mount", "-t", "ntfs-3g", "-o", "ro,allow_other", part[0], str(target))
+            steps.append(("mount", str(target)))
+            if (target / "Windows").is_dir() and not (into / "C").exists():
+                (into / "C").symlink_to(target.name)
+    return newest.name[len("Backup "):]
+
+
+def open_computer(run: Path, data: dict, into: Path, version: str = "") -> None:
+    """A computer's run: its LUN holds wbadmin's backups as VHDX images.
+
+    Layers, every one read-only: the LUN (loop, -r) -> its VMBACKUP volume
+    (ntfs-3g ro) -> for an older version, that volume's shadow copy
+    (vshadowmount, then loop -r and ntfs-3g ro) -> the newest "Backup <date>"
+    there -> each VHDX (qemu-nbd --read-only, format named) -> each NTFS volume
+    inside (ntfs-3g ro). The volume holding Windows is linked as "C". Every
+    step is recorded, so close undoes exactly what open did, and a failure
+    half-way undoes it at once. Do not browse while the computer's capture runs
+    (02:00 local): the agent writes the LUN then.
+    """
+    STATE.mkdir(parents=True, exist_ok=True)
+    pc = str(data.get("computer_name") or data.get("vm"))
+    steps: list = []
+    try:
+        partition = attach_lun(run, data, steps)
+        source = into / "backup-volume"
+        if version:
+            stores = dict(shadow_stores(partition))
+            if not version.isdigit() or int(version) not in stores:
+                raise RuntimeError(f"no version {version}; see: vmbackup-browse versions {pc}")
+            shadows = into / ".shadow-copies"
+            shadows.mkdir(parents=True, exist_ok=True)
+            sh("vshadowmount", "-X", "allow_other", partition, str(shadows))
+            steps.append(("fuse", str(shadows)))
+            loop = sh("losetup", "-r", "-f", "--show", str(shadows / f"vss{version}")).strip()
+            steps.append(("loop", loop))
+            partition = loop
+        source.mkdir(parents=True, exist_ok=True)
+        sh("mount", "-t", "ntfs-3g", "-o", "ro,allow_other", partition, str(source))
+        steps.append(("mount", str(source)))
+        taken = open_backup(source, pc, into, steps)
+    except Exception as exc:  # noqa: BLE001 - undo, then say what failed
+        unwind(steps)
+        die(f"opening {run.name} failed: {exc}")
+    (STATE / f"{into.name}.json").write_text(json.dumps(steps))
+    which = f"version {version}" if version else "newest"
+    print(f"opened {pc}'s backup of {taken} ({which}) read-only at {into}")
+    for entry in sorted(into.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        print(f"  {entry.name}{' -> ' + os.readlink(entry) if entry.is_symlink() else ''}")
+
+
+def cmd_versions(args) -> None:
+    """A computer's versions: the newest (on the volume) and each shadow copy."""
+    run, data = resolve(args.run)
+    if str(data.get("source") or "") != "wbadmin-iscsi":
+        die("versions are for Windows computers; for other runs use: vmbackup-browse list")
+    pc = str(data.get("computer_name") or data.get("vm"))
+    steps: list = []
+    try:
+        partition = attach_lun(run, data, steps)
+        stores = shadow_stores(partition)
+    except Exception as exc:  # noqa: BLE001
+        unwind(steps)
+        die(str(exc))
+    unwind(steps)
+    if args.json:
+        print(json.dumps([{"version": "", "label": "newest"}] +
+                         [{"version": str(number), "label": f"version {number}", "created": created}
+                          for number, created in reversed(stores)]))
+        return
+    print(f"{pc}: newest  (vmbackup-browse open {pc})")
+    for number, created in reversed(stores):
+        print(f"{pc}: version {number}, shadow copy of {created}  (vmbackup-browse open {pc} --version {number})")
+    if not stores:
+        print("no older versions are kept on this computer's backup volume yet")
+
+
+def disk_chain(run: Path, disk: dict) -> List[Path]:
+    """A disk's images oldest first: its full, then each incremental to this run.
+
+    Followed through ``parent_image`` from run to run of the same VM, the way the
+    agent's own restore resolves it (vmwareboot.chain_images), and checked against
+    the run's recorded ``chain`` where it has one. A missing link is refused: a
+    chain with a hole in it would show a disk that never existed.
+    """
+    images: List[Path] = []
+    current_run, current = run, disk
+    for _ in range(1000):
+        image = current_run / str(current.get("image") or "")
+        if not image.is_file():
+            die(f"{image} is missing: the chain to {run.name} is incomplete")
+        images.insert(0, image)
+        parent = str(current.get("parent_image") or "")
+        if not parent:
+            break
+        owners = [p for p in run.parent.iterdir() if (p / parent).is_file()]
+        if len(owners) != 1:
+            die(f"{parent} (the parent of {image.name}) is in {len(owners)} runs; need exactly one")
+        current_run = owners[0]
+        data = json.loads((current_run / "manifest.json").read_text(encoding="utf-8-sig"))
+        current = next((d for d in data.get("disks") or [] if d.get("image") == parent), None)
+        if current is None:
+            die(f"{current_run.name}'s manifest does not describe {parent}")
+    else:
+        die(f"the chain to {run.name} does not end")
+    return images
+
+
+def change_list(image: Path) -> Path:
+    """A delta's changed-block list, beside it in its run: ``extents-disk<key>.txt``
+    (vSphere) or ``changes-<key>.txt`` (Hyper-V, libvirt, Proxmox)."""
+    data = json.loads((image.parent / "manifest.json").read_text(encoding="utf-8-sig"))
+    disk = next((d for d in data.get("disks") or [] if Path(str(d.get("image") or "")).name == image.name), {})
+    key = str(disk.get("key") or "")
+    for name in (f"extents-disk{key}.txt", f"changes-{key}.txt"):
+        if key and (image.parent / name).is_file():
+            return image.parent / name
+    die(f"{image.name} has no changed-block list beside it: without one its zeroed "
+        "blocks cannot be told from unchanged ones, so this chain is not opened")
+
+
+def serve_chain(images: List[Path], size: int, name: str, steps: list) -> str:
+    """Start nbdkit on the chain, read-only; return the URI libguestfs opens."""
+    if not CHAINVIEW.is_file():
+        die(f"{CHAINVIEW} is missing: this workstation cannot open incrementals")
+    STATE.mkdir(parents=True, exist_ok=True)
+    socket, pidfile = STATE / f"{name}.sock", STATE / f"{name}.pid"
+    for stale in (socket, pidfile):
+        stale.unlink(missing_ok=True)
+    command = ["nbdkit", "-r", "--unix", str(socket), "--pidfile", str(pidfile),
+               "python", str(CHAINVIEW)]
+    # Each delta's changed-block list follows its layer: the view takes a declared
+    # area from the newest delta that declares it, zeros included (TODO P23).
+    for index, image in enumerate(images):
+        command.append(f"layer={image}")
+        if index:
+            command.append(f"changes={change_list(image)}")
+    command.append(f"size={size}")
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        die(f"could not serve the chain: {(result.stderr or result.stdout).strip()[-300:]}")
+    steps.append(("server", str(pidfile)))
+    for _ in range(40):
+        if socket.exists() and server_alive(str(pidfile)):
+            break
+        time.sleep(0.25)
+    else:
+        unwind(steps)
+        die("the chain server did not start")
+    # libguestfs's own form for a Unix socket; "nbd+unix://" is read as a file name.
+    return f"nbd://?socket={socket}"
+
+
+RATARMOUNT_INDEX = Path("/var/cache/vmbackup-ratarmount")
+
+
+def ratarmount_binary() -> str:
+    """ratarmount: on PATH, or where deploy-workstation installs it (pipx, user admin)."""
+    for candidate in (shutil.which("ratarmount"), "/home/admin/.local/bin/ratarmount", "/usr/local/bin/ratarmount"):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise RuntimeError("ratarmount is not installed (pipx install ratarmount)")
+
+
+#: Whether archives can be mounted (FUSE): not in the Docker desk's container, which
+#: runs with no added capability, so there they are unpacked instead.
+FUSE = Path("/dev/fuse")
+
+
+def open_linux(run: Path, data: dict, into: Path) -> None:
+    """A run of archives, each mounted read-only (ratarmount) as <into>/<name>. A
+    Linux computer: one tar.zst per filesystem (root, boot, boot-efi...). A Docker
+    project: definition, volume-<name>, bind-<path>, image-<ref>. The index lives on
+    the workstation, never beside the archive (the repository is read-only here).
+    Where FUSE is not offered (the Docker desk's container, decided 2026-11-01: no
+    added capability), each archive is unpacked there instead and made read-only;
+    closing deletes the copy. That costs the desk's scratch space and some time."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    mount = FUSE.exists()
+    if mount:
+        RATARMOUNT_INDEX.mkdir(parents=True, exist_ok=True)
+    steps: list = []
+    try:
+        binary = ratarmount_binary() if mount else ""
+        into.mkdir(parents=True, exist_ok=True)
+        for disk in data.get("disks") or []:
+            archive = run / str(disk.get("image") or "")
+            if not archive.is_file():
+                raise RuntimeError(f"{archive} is not there")
+            name = archive.name.removeprefix("fs-").removesuffix(".tar.zst") or "fs"
+            target = into / name
+            target.mkdir(parents=True, exist_ok=True)
+            if not mount:
+                # Recorded first, so a failure part-way still deletes what was written.
+                steps.append(("extract", str(target)))
+                if archive.name.endswith(".tar.zst"):
+                    sh("tar", "--zstd", "-x", "--numeric-owner", "-f", str(archive), "-C", str(target))
+                else:
+                    # A database dump is one compressed file, not a tar: shown as ratarmount
+                    # shows it, the file decompressed inside a folder of the archive's name.
+                    sh("zstd", "-q", "-d", str(archive), "-o", str(target / archive.name.removesuffix(".zst")))
+                sh("chmod", "-R", "a-w", str(target))
+                continue
+            # default_permissions: the files keep the modes they had on the computer,
+            # so /etc/shadow stays root's here too; root's tools still read all.
+            sh(binary, "-o", "ro,allow_other,default_permissions", "--index-folders", str(RATARMOUNT_INDEX),
+               str(archive), str(target))
+            steps.append(("fuse", str(target)))
+    except Exception as exc:  # noqa: BLE001 - undo, then say what failed
+        unwind(steps)
+        die(f"opening {run.name} failed: {exc}")
+    (STATE / f"{into.name}.json").write_text(json.dumps(steps))
+    print(f"opened {data.get('vm')} {run.name} read-only at {into}")
+    for entry in sorted(into.iterdir()):
+        mount = next((d.get("mountpoint") for d in data.get("disks") or []
+                      if str(d.get("image") or "").removeprefix("fs-").removesuffix(".tar.zst") == entry.name), "")
+        print(f"  {entry.name}" + (f"  ({mount})" if mount else ""))
+
+
+#: What an fstab line may name that is not a filesystem on these disks.
+NOT_ON_DISK = {"swap", "none", "tmpfs", "proc", "sysfs", "devpts", "nfs", "nfs4", "cifs", "smb3", "9p",
+               "virtiofs", "fuse.sshfs", "iso9660", "udf"}
+#: How open says what of the guest it could not mount; vmbackup-scan reads it.
+NOT_MOUNTED = "not mounted: "
+#: fstab's names for a filesystem, and the blkid field that holds each.
+BY_TAG = {"UUID": "UUID", "LABEL": "LABEL", "PARTUUID": "PART_ENTRY_UUID", "PARTLABEL": "PART_ENTRY_NAME"}
+
+
+def placed_by_fstab(fstab: str, root: str, blkids: dict) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Each filesystem the guest's fstab mounts, as (device, mountpoint), root first
+    and every parent before its children; and what could not be placed. The root is
+    the one inspection found, whatever fstab calls it."""
+    mounts = {"/": root}
+    left = []
+    for line in fstab.splitlines():
+        fields = line.split("#", 1)[0].split()
+        if len(fields) < 3 or not fields[1].startswith("/") or fields[1] == "/":
+            continue
+        spec, where, kind = fields[0], fields[1].rstrip("/"), fields[2]
+        if kind in NOT_ON_DISK or "bind" in (fields[3].split(",") if len(fields) > 3 else []):
+            continue
+        tag, _, value = spec.partition("=")
+        if tag not in BY_TAG and spec.startswith("/dev/disk/by-"):
+            # /dev/disk/by-partuuid/X is PARTUUID=X.
+            tag, value = spec[len("/dev/disk/by-"):].partition("/")[::2]
+            tag = {"uuid": "UUID", "label": "LABEL", "partuuid": "PARTUUID", "partlabel": "PARTLABEL"}.get(tag, "")
+        if tag in BY_TAG:
+            found = [device for device, fields_ in blkids.items()
+                     if fields_.get(BY_TAG[tag], "").lower() == value.strip('"').lower()]
+        else:
+            # The guest's own device names: vda1 to the appliance is sda1.
+            name = re.sub(r"^/dev/(?:x?vd|hd)([a-z]+\d*)$", r"/dev/sd\1", spec)
+            found = [name] if name in blkids else []
+        if len(found) == 1 and found[0] not in mounts.values():
+            mounts[where] = found[0]
+        else:
+            left.append(f"{where} ({spec})")
+    order = sorted(mounts, key=parents_first)
+    return [(mounts[where], where) for where in order], left
+
+
+def fstab_mounts(drives: List[str], log_path: Path, env) -> Tuple[List[Tuple[str, str]], List[str], dict, List[str]]:
+    """The guest's mounts placed by this desk (placed_by_fstab), read with guestfish
+    from the same disks: its root by inspection, its fstab, and blkid of every
+    filesystem; what inspection itself places ({mountpoint: device}, what
+    guestmount -i mounts); and every filesystem the disks hold that holds files (not
+    an installer's ISO). Nothing when there is no single operating system to place."""
+    def fish(script: str) -> str:
+        with open(log_path, "a") as log:
+            log.write(f"== guestfish --ro {' '.join(drives)} <<< {' ; '.join(script.splitlines())}\n")
+            done = subprocess.run(["guestfish", "--ro"] + drives, input=script, capture_output=True,
+                                  text=True, env=env)
+            log.write(done.stderr or "")
+        return done.stdout or ""
+
+    found = fish("run\necho @roots\ninspect-os\necho @filesystems\nlist-filesystems\n")
+    roots, filesystems, holding, part = [], [], [], ""
+    for line in found.splitlines():
+        if line.startswith("@"):
+            part = line
+        elif part == "@roots" and line.strip():
+            roots.append(line.strip())
+        elif part == "@filesystems" and ":" in line:
+            device, kind = (x.strip() for x in line.split(":", 1))
+            if kind not in ("swap", "unknown"):
+                filesystems.append(device)
+                if kind not in ("iso9660", "udf"):
+                    holding.append(device)
+    if len(roots) != 1:
+        return [], [], {}, []
+    script = (f"run\ninspect-os\necho @inspected\n-inspect-get-mountpoints {roots[0]}\n"
+              f"mount-ro {roots[0]} /\necho @fstab\n-cat /etc/fstab\n") + "".join(
+        f"echo @blkid {device}\n-blkid {device}\n" for device in filesystems)
+    fstab, blkids, inspected, part = [], {}, {}, ""
+    for line in fish(script).splitlines():
+        if line.startswith("@"):
+            part = line
+            if part.startswith("@blkid "):
+                blkids[part[len("@blkid "):]] = {}
+        elif part == "@inspected" and ": " in line:
+            where, device = line.split(": ", 1)
+            inspected[where.strip().rstrip("/") or "/"] = device.strip()
+        elif part == "@fstab":
+            fstab.append(line)
+        elif part.startswith("@blkid ") and ": " in line:
+            key, value = line.split(": ", 1)
+            blkids[part[len("@blkid "):]][key.strip()] = value.strip()
+    return (*placed_by_fstab("\n".join(fstab), roots[0], blkids), inspected, holding)
+
+
+def parents_first(where: str) -> tuple:
+    return (where.count("/") if where != "/" else 0, where)
+
+
+def cmd_open(args) -> None:
+    run, data = resolve(args.run)
+    if str(data.get("source") or "") == "wbadmin-iscsi":
+        into = placed(args.into) if args.into else BROWSE / opened_name(run)
+        into = into.with_name(f"{into.name}-v{args.version}") if args.version else into
+        if (STATE / f"{into.name}.json").exists():
+            die(f"{into} is already open; close it first")
+        open_computer(run, data, into, args.version or "")
+        print(f"copy what you need to /srv/scratch, then: vmbackup-browse close {into}")
+        return
+    if args.version:
+        die("--version is for Windows computers; other runs are opened by run: see vmbackup-browse list")
+    if str(data.get("source") or "") in ("linux-ssh", "docker"):
+        into = placed(args.into) if args.into else BROWSE / opened_name(run)
+        if (STATE / f"{into.name}.json").exists() or os.path.ismount(into):
+            die(f"{into} is already open; close it first")
+        open_linux(run, data, into)
+        print(f"copy what you need to /srv/scratch, then: vmbackup-browse close {into}")
+        return
+    disks = [d for d in data.get("disks") or []
+             if not str(d.get("key") or "").startswith(NOT_FILESYSTEMS)]
+    if not disks:
+        die(f"{run}: the manifest names no disk to open")
+    into = placed(args.into) if args.into else BROWSE / opened_name(run)
+    if os.path.ismount(into):
+        die(f"{into} is already open; close it first")
+    if (STATE / f"{into.name}.json").exists():
+        die(f"{into} is already open; close it first")
+    command = ["guestmount", "--ro", "-o", "allow_other"]
+    steps: list = []
+    for disk in disks:
+        chain = disk_chain(run, disk)
+        if len(chain) == 1:
+            image = chain[0]
+            command += ["--format=" + image_format(image), "-a", str(image)]
+            continue
+        # An incremental: the full and every delta to it, served as one disk.
+        for image in chain:
+            image_format(image)                  # raw only; a chain never mixes formats
+        size = int(disk.get("size_bytes") or 0) or chain[0].stat().st_size
+        uri = serve_chain(chain, size, f"{into.name}-{disk.get('key') or len(steps)}", steps)
+        print(f"{disk.get('label') or disk.get('key')}: a chain of {len(chain)} image(s), "
+              f"{chain[0].parent.name} to {run.name}")
+        command += ["--format=raw", "-a", uri]
+    into.mkdir(parents=True, exist_ok=True)
+
+    def give_up(message: str) -> None:
+        unwind(steps)
+        if into.is_dir() and not os.path.ismount(into) and not any(into.iterdir()):
+            into.rmdir()
+        die(message)
+
+    if steps:
+        # Recorded before the mount, so a close always finds the servers; the
+        # guestmount is recorded last so it is undone first.
+        steps.append(("guestmount", str(into)))
+        (STATE / f"{into.name}.json").write_text(json.dumps(steps))
+    # guestmount's output to a file, never a pipe: it forks into the background, and
+    # its background half writing to a pipe this program has closed would die of
+    # SIGPIPE with nothing said. The file is what a dead mount is explained from;
+    # --debug fills it with libguestfs's own trace (2026-11-30: deb12-bios's mount
+    # died at once on the desk, its two disks served as chains, and left no word).
+    STATE.mkdir(parents=True, exist_ok=True)
+    log_path = STATE / f"{into.name}.guestmount.log"
+    env = dict(os.environ, LIBGUESTFS_DEBUG="1", LIBGUESTFS_TRACE="1") if getattr(args, "debug", False) else None
+
+    def mount(extra: list) -> subprocess.CompletedProcess:
+        with open(log_path, "a") as log:
+            log.write(f"== {' '.join(command + extra)}\n")
+            log.flush()
+            done = subprocess.run(command + extra, stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env)
+        tail = log_path.read_text(errors="replace")[-2000:]
+        return subprocess.CompletedProcess(done.args, done.returncode, "", tail)
+
+    # What the guest's /etc/fstab mounts, placed by inspection where it can and by
+    # this desk where it cannot (2026-12-06: the desk's libguestfs 1.52 leaves out
+    # what fstab names by PARTUUID, and guestmount -i opens the rest without a word,
+    # so a scan read part of the guest and called it clean). Inspection's own
+    # placing wins: it also follows LVM and the guest's /dev/mapper names.
+    mounts, left, inspected, holding = fstab_mounts(command[4:], log_path, env)
+    plan = dict(inspected)
+    for device, where in mounts:
+        if where not in plan and device not in plan.values():
+            plan[where] = device
+    planned = [(plan[where], where) for where in sorted(plan, key=parents_first)]
+    unplaced = [entry for entry in left if entry.split(" ", 1)[0] not in plan]
+    absent: List[str] = []
+    if unplaced and not set(holding) - set(plan.values()):
+        # Every filesystem the backup holds is placed, so what fstab names beyond
+        # them is not in this backup (a disk left out of it on purpose, or one gone
+        # since): nothing here is unread, and it is said, not counted against it.
+        absent, unplaced = unplaced, []
+    by_hand = [planned] + ([planned[:1]] if len(planned) > 1 else []) if plan else []
+    attempts = (by_hand[:1] + [None] + by_hand[1:]) if set(plan) - set(inspected) else [None] + by_hand
+    unmounted: List[str] = []
+    opened = False
+    for attempt in attempts:
+        if attempt is None:
+            start = log_path.stat().st_size if log_path.exists() else 0
+            result = mount(["-i", str(into)])
+            if result.returncode != 0 and not plan:
+                # No operating system to inspect (a data disk, a computer's LUN): mount
+                # the first filesystem instead and say which one it was.
+                listed = subprocess.run(
+                    ["virt-filesystems", "--no-title"] + command[4:],
+                    capture_output=True, text=True).stdout.split()
+                if not listed:
+                    (STATE / f"{into.name}.json").unlink(missing_ok=True)
+                    give_up(f"{run.name}: no operating system and no filesystem found: "
+                            f"{result.stderr.strip()[-300:]}")
+                result = mount(["-m", listed[0], str(into)])
+                if result.returncode != 0:
+                    (STATE / f"{into.name}.json").unlink(missing_ok=True)
+                    give_up(f"mounting {listed[0]} failed: {result.stderr.strip()[-300:]}")
+                print(f"no operating system found; mounted {listed[0]} (others: {', '.join(listed[1:]) or 'none'})")
+                missed = listed[1:]
+            else:
+                # guestmount -i mounts what inspection placed, and of those it skips any
+                # that fails to mount, saying only "(ignored)".
+                said = log_path.read_text(errors="replace")[start:] if log_path.exists() else ""
+                missed = [f"{where} ({device})" for where, device in plan.items() if where not in inspected]
+                if "could not be mounted (ignored)" in said:
+                    missed += [line.split("error: ", 1)[1].strip() for line in said.splitlines()
+                               if "libguestfs: error: mount" in line] or ["a filesystem guestmount skipped"]
+        else:
+            result = mount([arg for device, where in attempt for arg in ("-m", f"{device}:{where}")] + [str(into)])
+            missed = [f"{where} ({device})" for device, where in planned[len(attempt):]]
+        if result.returncode == 0:
+            time.sleep(2)
+            if not dead(into) and os.path.ismount(into):
+                if attempt:
+                    print("mounted by the guest's /etc/fstab, placed here: "
+                          + ", ".join(f"{where} {device}" for device, where in attempt))
+                unmounted = unplaced + missed
+                opened = True
+                break
+        if dead(into):
+            subprocess.run(["umount", "-l", str(into)], capture_output=True)
+    # A mount that dies as soon as it is made is not an open backup: say why.
+    if not opened or dead(into) or not os.path.ismount(into):
+        said = log_path.read_text(errors="replace").strip()[-600:] if log_path.exists() else ""
+        steps.append(("guestmount", str(into)))
+        unwind(steps)
+        (STATE / f"{into.name}.json").unlink(missing_ok=True)
+        die(f"{run.name}: the mount ended as soon as it was made; guestmount said: {said or 'nothing'}"
+            f" (the whole log: {log_path}; again with --debug for libguestfs's own trace)")
+    print(f"opened {data.get('vm')} {run.name} read-only at {into}")
+    if absent:
+        print(f"not in this backup: {', '.join(absent)}")
+    if unmounted:
+        # A scan reads this line: what is not mounted was not scanned (never "clean").
+        print(f"{NOT_MOUNTED}{', '.join(unmounted)}")
+    print(f"copy what you need to /srv/scratch, then: vmbackup-browse close {into}")
+
+
+def cmd_close(args) -> None:
+    # A dead mount is still a folder to close: is_dir() would fail on it (2026-11-30,
+    # which stopped every close, the scan's too).
+    opened = sorted(p for p in BROWSE.iterdir() if dead(p) or p.is_dir())
+    if not args.dir:
+        targets = opened
+    elif Path(args.dir).is_absolute() or "/" in args.dir:
+        targets = [placed(args.dir)]
+    else:
+        # A machine's name, as `open` takes it: every backup of it that is open.
+        targets = [p for p in opened if p.name.startswith(f"{args.dir}-")]
+        if not targets:
+            die(f"nothing of {args.dir} is open (open: {', '.join(p.name for p in opened) or 'nothing'})")
+    incomplete = False
+    for target in targets:
+        state = STATE / f"{target.name}.json"
+        if state.exists():
+            left = unwind(json.loads(state.read_text()))
+            if left:
+                state.write_text(json.dumps([entry[:2] for entry in left][::-1]))
+                print(f"{target}: NOT fully closed; still attached:", file=sys.stderr)
+                for entry in left:
+                    where = f" (mounted by something else at {entry[2]})" if len(entry) > 2 else ""
+                    print(f"  {entry[0]} {entry[1]}{where}", file=sys.stderr)
+                print("unmount those, then run close again", file=sys.stderr)
+                incomplete = True
+                continue
+            state.unlink()
+            for entry in sorted(target.iterdir(), key=lambda e: e.name.startswith("."))[::-1] if target.is_dir() else []:
+                if entry.is_symlink():
+                    entry.unlink()
+                elif entry.is_dir() and not os.path.ismount(entry) and not any(entry.iterdir()):
+                    entry.rmdir()
+        if dead(target):
+            subprocess.run(["umount", "-l", str(target)], check=False)
+            print(f"{target}: its mount had died; detached")
+        if os.path.ismount(target):
+            subprocess.run(["guestunmount", str(target)], check=False)
+        if target.parent == BROWSE and target.is_dir() and not any(target.iterdir()):
+            target.rmdir()
+            print(f"closed {target}")
+    if incomplete:
+        sys.exit(1)
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        # The program itself, not the interpreter: sudo allows this path, never python3.
+        os.execvp("sudo", ["sudo", os.path.abspath(sys.argv[0])] + sys.argv[1:])  # noqa: S606 - itself again, by sudo's rule
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("list"); p.add_argument("vm", nargs="?"); p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("versions"); p.add_argument("run"); p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_versions)
+    p = sub.add_parser("open"); p.add_argument("run"); p.add_argument("--into")
+    p.add_argument("--version", default="", help="a Windows computer's older version (see versions)")
+    p.add_argument("--debug", action="store_true", help="a VM's disks: libguestfs's own trace into the mount's "
+                   "log (/run/vmbackup-browse/NAME.guestmount.log), to find why a mount fails")
+    p.set_defaults(func=cmd_open)
+    p = sub.add_parser("close"); p.add_argument("dir", nargs="?"); p.set_defaults(func=cmd_close)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

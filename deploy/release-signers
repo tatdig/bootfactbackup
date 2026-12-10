@@ -1,0 +1,5 @@
+# The keys that sign Bootfact's releases (docs/kvm/INSTALL.md, "Get the bundle" and "Update it").
+# A manager installed from a signed release pins this list and takes later
+# releases only signed by a key in it.
+release@bootfact.org namespaces="bootfact-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINIJrvK17bQUZCuh5hjsvavBKoygEhR29+uE4QBcn8iC Bootfact release key
+release@bootfact.org namespaces="bootfact-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDtXBC9XvA73GCDeW8Vb8Ly7au6buHAlxvuU0PryYp+F Bootfact release key (backup)

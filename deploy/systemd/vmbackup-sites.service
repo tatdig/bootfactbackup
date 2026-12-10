@@ -1,0 +1,46 @@
+[Unit]
+Description=vmbackup: fetch the reports remote sites write
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+
+# The site writes its report to a file because this appliance's API listens on
+# loopback by design and a site 300 miles away cannot reach it. Reading that file
+# over SSH is all this does: it never tells a site to back anything up, and the
+# site keeps working when this fails.
+User=root
+Group=root
+
+Environment=VMBACKUP_CONFIG=/etc/vmbackup/config.yaml
+# Explicit rather than load-bearing: ssh resolves ~/.ssh/known_hosts from HOME
+# when it is set and from the passwd entry when it is not, and the fetch was
+# measured working both ways (2026-09-21) — but a unit that names the account's
+# home does not depend on which of those OpenSSH is doing.
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/opt/vmbackup-venv/bin/vmbackup sites --fetch
+
+# A non-zero exit means a site could not be read, and that is worth seeing in
+# `systemctl --failed`; the retry is the next tick of the timer, not a restart
+# loop. Nothing here cancels or misses a backup: a site backs up on its own.
+SuccessExitStatus=0
+TimeoutStartSec=300
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# Read-only, not hidden: ssh must read the key and known_hosts under /root.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/vmbackup /var/log/vmbackup
+
+[Install]
+WantedBy=multi-user.target

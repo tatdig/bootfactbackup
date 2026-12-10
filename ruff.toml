@@ -1,0 +1,37 @@
+# The linter and the static analysis every release must pass: the release proof
+# (deploy/publish/export-codeberg.py --prove) runs `ruff check` over the exported
+# tree with this file, and refuses the release on any finding. CONTRIBUTING.md
+# says how to run it by hand.
+#
+# F is pyflakes (unused and undefined names); S is bandit's security rules. Each
+# rule left out below is a decision, with its reason; a single line that must
+# break a rule says why beside its `# noqa`.
+
+target-version = "py39"
+extend-exclude = ["backend/build", "*.egg-info", "scratch", "dist", "build"]
+
+[lint]
+select = ["F", "S"]
+ignore = [
+    # Every subprocess is an argv list, never a shell string, and nothing reaches
+    # it unquoted; the tools are found on the fixed PATH of root's services.
+    "S603", "S607",
+    # A best-effort step (a cleanup, a probe, an optional report field) that must
+    # never fail the backup it serves: deliberate, and each says so beside it.
+    "S110", "S112",
+    # XML is the hypervisor's own domain definitions, parsed by ElementTree, which
+    # resolves no external entities; Python's expat (2.4.1 and later) refuses
+    # entity expansion attacks.
+    "S314",
+    # assert states an invariant of the code, not a check of anyone's input.
+    "S101",
+]
+
+[lint.per-file-ignores]
+# Tests run as the developer, on fixtures they make; and a fixture imported from a
+# shared module is named again as a test's parameter, which is how pytest wants it.
+"backend/tests/*" = ["S", "F811"]
+# Every statement built as a string here puts in only column and table names from
+# the code itself or an allow-list (JOB_COLUMNS, DISK_COLUMNS), and "?" placeholders;
+# every value is a bound parameter. Checked one by one on 2026-11-19.
+"backend/vmbackup/db.py" = ["S608"]

@@ -1,0 +1,50 @@
+[Unit]
+Description=vmbackup REST API (VMware ESXi backup backend)
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# The engine drives pyVmomi, nbdkit/VDDK, qemu-img, snapshot creation and
+# snapshot consolidation. All of those require root; the PHP frontend, which is
+# the only thing exposed to users, runs unprivileged and reaches this service
+# over loopback with a token.
+User=root
+Group=root
+
+Environment=VMBACKUP_CONFIG=/etc/vmbackup/config.yaml
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/opt/vmbackup-venv/bin/vmbackup serve --log-level info
+
+Restart=on-failure
+RestartSec=5
+
+# A backup must be given time to unwind: the shutdown path cancels the running
+# job so that the temporary vSphere snapshot is removed before the process dies.
+# Killing it too early would strand an orphan snapshot on the VM.
+KillSignal=SIGTERM
+TimeoutStopSec=300
+
+# Contain the damage if the service is ever compromised. The engine needs to
+# write only to its storage, database and log directories. /backup-local is
+# the production manager's local disk; '-' skips it where it does not exist (a
+# KVM release manager keeps everything under /var/lib/vmbackup, and without the
+# '-' systemd refuses to start the service: status=226/NAMESPACE).
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=-/backup-local /var/lib/vmbackup /var/log/vmbackup
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

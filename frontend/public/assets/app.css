@@ -1,0 +1,851 @@
+/* vmbackup web frontend - plain CSS, no external assets, no build step. */
+
+:root {
+  --bg: #10151c;
+  --panel: #18202b;
+  --panel-2: #1e2836;
+  --line: #2b3849;
+  --text: #e6edf5;
+  --muted: #93a3b8;
+  --accent: #3b82f6;
+  --ok: #1f9d55;
+  --warn: #b7791f;
+  --bad: #c0392b;
+  --info: #2b6cb0;
+  --radius: 8px;
+}
+
+* { box-sizing: border-box; }
+
+/* app.js toggles element.hidden; make sure no layout rule can override it. */
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+a { color: #7fb3ff; text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+code, .path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.88em;
+  word-break: break-all;
+}
+
+/* ------------------------------------------------------------------ top bar */
+
+.topbar {
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.topbar-inner {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 10px 18px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.brand {
+  font-weight: 700;
+  font-size: 1.05rem;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
+/* Bootfact's mark (deploy/branding/make-marks.py): a platter inside its site's boundary. */
+.brand-mark { width: 24px; height: 24px; flex: none; }
+
+.mainnav { display: flex; gap: 14px; }
+
+.mainnav a {
+  color: var(--muted);
+  padding: 4px 2px;
+  border-bottom: 2px solid transparent;
+}
+
+/* The start of a group: a gap and a faint divider before it. */
+.mainnav a.nav-group {
+  margin-left: 8px;
+  padding-left: 16px;
+  border-left: 1px solid var(--line);
+}
+
+.mainnav a.active,
+.mainnav a:hover {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+  text-decoration: none;
+}
+
+.topbar-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.user { color: var(--muted); font-size: 0.9rem; text-decoration: none; }
+a.user:hover { color: var(--text); text-decoration: underline; }
+/* "Get support": every signed-in user's way to help (KB-051), beside their name. */
+.help-link { color: var(--muted); font-size: 0.9rem; text-decoration: none; }
+.help-link:hover, .help-link.active { color: var(--text); text-decoration: underline; }
+
+/* ------------------------------------------------------------------- layout */
+
+.page {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 18px;
+}
+
+.pagehead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 4px 0 14px;
+  flex-wrap: wrap;
+}
+
+.pagehead h1 { font-size: 1.35rem; margin: 0; }
+
+.pagefoot {
+  max-width: 1180px;
+  margin: 0 auto 30px;
+  padding: 14px 18px 0;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.8rem;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  margin-bottom: 16px;
+}
+
+.card h2 { font-size: 1rem; margin: 0 0 12px; }
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.card-head h2 { margin: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+.muted { color: var(--muted); }
+.small { font-size: 0.82rem; }
+.sub { font-size: 0.8rem; }
+
+/* ------------------------------------------------------------------- tables */
+
+.table-wrap { overflow-x: auto; }
+
+table.grid {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+table.grid th,
+table.grid td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+table.grid thead th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+table.grid tbody tr:hover { background: var(--panel-2); }
+
+/* The Jobs list: a long report wraps in its own column, never the job, agent or time
+   beside it (seen on the install video's takes, 2026-11-11). */
+table.grid.jobs td:not(:last-child) { white-space: nowrap; }
+table.grid.jobs td:last-child { min-width: 18em; }
+
+/* The Agents page: each agent is a tbody of several rows (its figures, then the
+   boot verdict, storage, window, what it accepts). Inside one, no lines between
+   the rows; between two, space and a stronger line, so it is clear where one
+   agent ends and the next begins. The whole block lights up together. */
+table.grid tbody.agent-block > tr > td { border-bottom: none; padding-top: 4px; padding-bottom: 4px; }
+table.grid tbody.agent-block > tr:first-child > td { padding-top: 16px; }
+table.grid tbody.agent-block > tr:last-child > td { padding-bottom: 16px; }
+table.grid tbody.agent-block + tbody.agent-block > tr:first-child > td { border-top: 2px solid var(--line); }
+table.grid tbody.agent-block > tr:first-child > td.agent-name strong { font-size: 1.05rem; }
+table.grid tbody.agent-block tr:hover { background: none; }
+table.grid tbody.agent-block:hover > tr { background: var(--panel-2); }
+/* Folded (_agent_collapse.php): only the agent's first row, its name and figures. */
+table.grid tbody.agent-block.folded > tr:not(:first-child) { display: none; }
+table.grid tbody.agent-block.folded > tr:first-child > td { padding-bottom: 16px; }
+.agent-toggle {
+  background: none;
+  border: 0;
+  padding: 0 4px 0 0;
+  font: inherit;
+  color: var(--muted);
+  cursor: pointer;
+}
+.agent-toggle:hover { color: var(--text); }
+.agent-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.agent-toggle .group-caret::before { content: "\25BE"; }                      /* down: shown */
+.agent-toggle[aria-expanded="false"] .group-caret::before { content: "\25B8"; } /* right: folded */
+
+/* Two-level inventory grouping: datacenter, then cluster within it. The
+   datacenter row is the stronger of the two so the nesting reads at a glance. */
+table.grid tbody tr.group-dc th {
+  background: var(--panel-2);
+  color: var(--text);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.76rem;
+}
+
+table.grid tbody tr.group-cluster th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* Collapsible group headers. The whole header is a button so the entire row is
+   a click target, and so it is focusable and answers Enter/Space. */
+table.grid tbody tr.group-dc th,
+table.grid tbody tr.group-cluster th {
+  padding: 0;
+}
+
+.group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 10px;
+  background: none;
+  border: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* --line, not --panel-2: the datacenter header already sits on --panel-2, so a
+   hover tint of the same colour would give no feedback on the row an operator is
+   most likely to click. */
+.group-toggle:hover { background: var(--line); }
+.group-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.group-toggle .group-caret {
+  flex: none;
+  width: 0.7em;
+  color: var(--muted);
+}
+
+.group-toggle .group-caret::before { content: "\25BE"; } /* down: expanded */
+.group-toggle[aria-expanded="false"] .group-caret::before { content: "\25B8"; } /* right */
+
+.group-indent { padding-left: 24px; }
+
+/* `hidden` on a table row is only honoured if nothing sets its display, so be
+   explicit rather than relying on the user-agent rule. */
+table.grid tbody tr[hidden] { display: none; }
+
+.actions-col { white-space: nowrap; }
+
+.actions-col .btn { margin-right: 4px; }
+
+ul.hashlist,
+ul.checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+ul.hashlist li { margin: 0 0 3px; font-size: 0.82rem; }
+
+ul.checklist li { margin: 0 0 6px; }
+
+/* A short list read across, such as the seven weekdays: a row that wraps on a
+   narrow screen instead of a column seven lines tall. */
+ul.checklist.checklist-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+ul.checklist.checklist-inline li { margin: 0; }
+
+.disk-label { font-weight: 600; margin-right: 6px; }
+
+/* --------------------------------------------------------------- definition */
+
+dl.kv {
+  display: grid;
+  grid-template-columns: minmax(140px, 220px) 1fr;
+  gap: 6px 16px;
+  margin: 0;
+}
+
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; }
+
+/* ------------------------------------------------------------------ banners */
+
+.banner {
+  border: 1px solid var(--line);
+  border-left-width: 4px;
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: var(--panel);
+}
+
+.banner-prominent { padding: 14px 16px; font-size: 1rem; }
+.banner-detail { margin-top: 6px; color: var(--muted); font-size: 0.88rem; }
+
+.banner-success { border-left-color: var(--ok); }
+.banner-warning { border-left-color: var(--warn); }
+.banner-error { border-left-color: var(--bad); }
+.banner-info { border-left-color: var(--info); }
+
+.dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-left: 6px;
+}
+
+.dot-ok { background: var(--ok); }
+
+.flashes { margin-bottom: 4px; }
+
+/* An agent's hypervisor, left of its name on the Agents page. The shape tells
+   the kinds apart; the colour only helps (see _hypervisor_icon.php). */
+.hv-icon {
+  width: 1.25em;
+  height: 1.25em;
+  vertical-align: -0.25em;
+  margin-right: 6px;
+  flex: none;
+}
+
+.hv-icon-vmware { color: #7cb342; }
+.hv-icon-hyperv { color: #4f8fe6; }
+.hv-icon-kvm { color: #e8833a; }
+.hv-icon-libvirt { color: #d9534f; }
+.hv-icon-docker { color: #2bb5d8; }
+.hv-icon-windows { color: #a78bfa; }
+.hv-icon-unknown { color: var(--muted); }
+
+.agent-name { white-space: nowrap; }
+
+/* ------------------------------------------------------------------- badges */
+
+.badge {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.badge-success, .badge-ok, .badge-poweredon { background: rgba(31, 157, 85, 0.22); border-color: var(--ok); }
+.badge-running, .badge-queued, .badge-pending { background: rgba(59, 130, 246, 0.2); border-color: var(--accent); }
+.badge-failed, .badge-degraded { background: rgba(192, 57, 43, 0.22); border-color: var(--bad); }
+.badge-cancelled, .badge-skipped, .badge-suspended, .badge-poweredoff { background: rgba(183, 121, 31, 0.2); border-color: var(--warn); }
+.badge-warning { background: rgba(183, 121, 31, 0.2); border-color: var(--warn); }
+/* vSphere endpoint type: vCenter is the fuller connection, so it reads "good". */
+.badge-vcenter { background: rgba(31, 157, 85, 0.22); border-color: var(--ok); }
+.badge-esxi { background: rgba(59, 130, 246, 0.2); border-color: var(--accent); }
+/* Unknown is grey, as clear as the colours but plainly not a verdict: a border of its
+   own (the card's line vanished against the card) and the muted text (4.9:1 on it). */
+.badge-unknown { background: rgba(147, 163, 184, 0.15); border-color: #6b7a8f; color: var(--muted); }
+
+/* ---------------------------------------------------------------- progress */
+
+.progress {
+  height: 14px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, #2563eb, #38bdf8);
+  transition: width 0.4s ease;
+}
+
+.progress-text {
+  display: flex;
+  gap: 14px;
+  align-items: baseline;
+  margin: 8px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------- log */
+
+.log {
+  background: #0b0f14;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  max-height: 420px;
+  overflow: auto;
+}
+
+.log-lines { display: block; }
+
+.log-line {
+  display: flex;
+  gap: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.82rem;
+  padding: 1px 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.log-ts { color: var(--muted); flex: 0 0 auto; }
+.log-level { flex: 0 0 auto; font-weight: 700; }
+.log-msg { flex: 1 1 auto; }
+
+.log-level-debug .log-level { color: #8b9bb0; }
+.log-level-info .log-level { color: #7fb3ff; }
+.log-level-warning .log-level { color: #e3b341; }
+.log-level-error .log-level { color: #ff7b72; }
+
+/* -------------------------------------------------------------------- forms */
+
+.field { display: block; margin-bottom: 12px; }
+.field-label { display: block; color: var(--muted); font-size: 0.82rem; margin-bottom: 4px; }
+
+input[type="text"],
+input[type="password"],
+input[type="email"],
+input[type="number"],
+select {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 7px 9px;
+  font: inherit;
+  min-width: 220px;
+}
+
+input[type="text"]:focus,
+input[type="password"]:focus,
+input[type="email"]:focus,
+input[type="number"]:focus,
+select:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.fieldset {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 14px 12px;
+  margin: 0 0 14px;
+}
+
+.fieldset legend { color: var(--muted); font-size: 0.82rem; padding: 0 6px; }
+
+.checkbox { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+
+.inline-form { display: inline; }
+
+.filter-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.filter-form .field { margin-bottom: 0; }
+
+.btn {
+  display: inline-block;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 7px 13px;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.btn:hover { text-decoration: none; border-color: var(--accent); }
+
+.btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+.btn-quiet { color: var(--muted); }
+.btn-small { padding: 4px 9px; font-size: 0.82rem; }
+.btn-block { width: 100%; margin-top: 6px; }
+
+/* -------------------------------------------------------------- login/error */
+
+.login-body,
+.error-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 24px;
+}
+
+.login-wrap, .error-wrap { width: 100%; max-width: 420px; }
+
+.login-title { margin: 0 0 2px; font-size: 1.4rem; text-align: center; }
+.login-sub { margin: 0 0 20px; text-align: center; color: var(--muted); font-size: 0.88rem; }
+.login-card { padding: 20px; }
+
+.error-card { padding: 22px; text-align: center; }
+.error-status { color: var(--muted); font-size: 0.8rem; letter-spacing: 0.08em; margin: 0 0 6px; }
+.error-card h1 { margin: 0 0 10px; font-size: 1.2rem; }
+.error-card p { margin: 0 0 16px; }
+
+@media (max-width: 640px) {
+  dl.kv { grid-template-columns: 1fr; gap: 2px 0; }
+  dl.kv dt { margin-top: 8px; }
+  .topbar-right { margin-left: 0; }
+}
+
+/* ------------------------------------------------------------------ restore */
+
+/* A form whose sections read one after another rather than side by side. */
+.stack-form { display: flex; flex-direction: column; gap: 14px; }
+
+.pagehead-actions { display: flex; gap: 8px; align-items: center; }
+
+.field-hint { color: var(--muted); font-size: 0.78rem; margin: 0; }
+
+/* Replacing a VM's disk is the one action on this page that is hard to undo,
+   so it is visually separated from the ordinary destination fields. */
+.danger-box {
+  border: 1px solid rgba(192, 57, 43, 0.45);
+  background: rgba(192, 57, 43, 0.08);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* A new VM is the safe alternative to replacing one, so it is set apart from
+   the danger box rather than styled like it. */
+.newvm-box {
+  border: 1px solid var(--accent);
+  background: rgba(59, 130, 246, 0.08);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Sections that only apply once their checkbox is ticked. The script in app.js
+   adds .is-hidden while they do not apply. */
+.is-hidden { display: none; }
+
+/* A job that restores is a different operation from one that backs up, and the
+   two appear in the same list. */
+.badge-restore { background: rgba(139, 92, 246, 0.22); border-color: #8b5cf6; }
+
+/* Deleting a backup is irreversible, so it stays collapsed until asked for
+   rather than sitting in the row as a button somebody clicks by accident. */
+.delete-backup { margin-top: 4px; }
+.delete-backup summary {
+  cursor: pointer;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.delete-backup[open] summary { color: var(--bad); }
+.delete-backup form { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.delete-backup .field-label { font-size: 0.76rem; }
+
+/* The removal log is reference material, not the headline: collapsed, and
+   visibly separate from the backups that are still restorable. */
+details.card.removals { margin-top: 18px; }
+details.card.removals > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 4px 0;
+}
+details.card.removals[open] > summary { margin-bottom: 8px; }
+
+/* --------------------------------------------------------- repository page */
+
+/* Each VM is one card. The page's first question is "is this VM protected, and
+   how fresh?", which the card answers outright; what the newest backup depends
+   on and what else is retained are real but secondary, so they are disclosures
+   inside the card rather than more rows on the page. */
+.repository-summary { margin: 0 0 14px; }
+
+/* Slightly more room under a VM's heading than the default card head: the
+   metrics below it are the answer to the question the heading asks. */
+.vm-backup .card-head { margin-bottom: 14px; }
+
+.metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 34px;
+  margin: 0 0 14px;
+}
+
+.metrics .metric { min-width: 132px; }
+
+.metrics dt {
+  color: var(--muted);
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.metrics dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; }
+
+.backup-actions {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+/* A chain is a sequence a restore replays in order, so it is numbered and
+   drawn as one connected run rather than as a bulleted list. */
+details.chain,
+details.others,
+details.retention { margin-top: 10px; }
+
+details.chain > summary,
+details.others > summary,
+details.retention > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 4px 0;
+}
+
+details.chain[open] > summary,
+details.others[open] > summary,
+details.retention[open] > summary { margin-bottom: 6px; }
+
+ol.chain-list { list-style: none; margin: 0; padding: 0; }
+
+ol.chain-list > li.chain-step {
+  border-left: 2px solid var(--line);
+  margin-left: 8px;
+  padding: 0 0 12px 14px;
+}
+
+ol.chain-list > li.chain-step:last-child { padding-bottom: 2px; }
+
+.chain-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.chain-index { font-variant-numeric: tabular-nums; }
+
+/* Per-backup disk detail: every disk and digest is still here, but it is the
+   answer to "is this image intact?", not to "what do I have?". */
+details.disk-detail summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+details.disk-detail[open] summary { color: var(--text); }
+
+/* --------------------------------------------------------- repository growth */
+
+/* A day-per-column bar chart, drawn with divs rather than a canvas so it needs
+   no JavaScript and no library. Bars grow up from a baseline for a day that
+   added more than it freed, and hang below it for a prune — which is why the
+   plot area is a fixed height with the bar anchored at its bottom. */
+.trend {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  margin: 6px 0 4px;
+}
+
+.trend-day {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.trend-plot {
+  width: 100%;
+  height: 56px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.trend-bar {
+  width: 70%;
+  min-height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: linear-gradient(180deg, #38bdf8, #2563eb);
+}
+
+/* The same bar, tinted green: a day that freed more than it added. */
+.trend-bar-down {
+  background: linear-gradient(180deg, var(--ok), #157347);
+}
+
+.trend-bar-flat {
+  height: 2px;
+  background: var(--line);
+}
+
+.trend-label {
+  font-size: 0.7rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------- storage options */
+/* The three ways to reach a share are a sequence, so they are numbered. The
+   default list styling is kept, with room around each so the forms inside do
+   not run together. */
+ol.storage-options { margin: 0; padding-left: 22px; }
+ol.storage-options > li { margin-bottom: 22px; }
+ol.storage-options > li > h3 { font-size: 0.92rem; margin: 0 0 4px; }
+ol.storage-options > li > p { margin: 0 0 8px; }
+
+/* Two post buttons that sit side by side without becoming a form block. */
+form.inline-form { display: inline-block; margin-right: 8px; }
+
+/* ------------------------------------------------------ repository groups */
+/* Every record the Repository page shows is grouped by the machine that holds it,
+   so the page reads "this appliance, then each site". Native <details>, because a
+   collapse that needs script is one that fails silently when the script does not
+   run — and this page has no other mechanism it can rely on everywhere. */
+details.site-group > summary.site-summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 10px;
+  padding: 2px 0;
+  list-style: none;
+}
+details.site-group > summary.site-summary::-webkit-details-marker { display: none; }
+details.site-group > summary.site-summary::before {
+  content: "▸";
+  color: var(--muted);
+}
+details.site-group[open] > summary.site-summary::before { content: "▾"; }
+details.site-group[open] > summary.site-summary { margin-bottom: 8px; }
+.site-summary .site-name { font-weight: 600; }
+
+/* ------------------------------------------------------------ numeric cells */
+/* Right-aligned and tabular, so a column of sizes and counts can be compared by
+   eye instead of read one at a time. */
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* A site's production hours (Agents page): one compact row of weekday fields. */
+.window-edit { margin-top: 6px; }
+/* "Set / Change production hours" reads as a link (the site's link colour, underline
+   on hover), not as a toggle: as plain muted text it was guessable but not obvious. */
+.window-edit summary { cursor: pointer; display: inline; list-style: none; color: #7fb3ff; }
+.window-edit summary::-webkit-details-marker { display: none; }
+.window-edit summary:hover, .window-edit summary:focus-visible { text-decoration: underline; }
+.window-edit[open] summary { text-decoration: underline; }
+.window-form { margin-top: 8px; display: grid; gap: 8px; max-width: 920px; }
+.window-days { display: flex; flex-wrap: wrap; gap: 8px; }
+.window-days label { display: flex; flex-direction: column; font-size: 0.85em; }
+.window-days input { width: 8.5em; }
+
+/* Printing a page (the Schedules page was printed 2026-10-14 and lost its last two
+   columns): every column on the paper, no navigation, no buttons. */
+@media print {
+  .topbar, .mainnav, .topbar-right, .actions-col, form, details > summary { display: none !important; }
+  .table-wrap { overflow: visible !important; }
+  table.grid { width: 100%; font-size: 9pt; table-layout: auto; }
+  table.grid th, table.grid td { padding: 3px 5px; }
+  tr { break-inside: avoid; }
+  body { background: #fff; }
+}
+
+/* ---------------------------------------------------------------- retention */
+.retention-form { align-items: flex-end; gap: 0.75rem; flex-wrap: wrap; }
+.retention-field { display: inline-flex; flex-direction: column; }
+.retention-num { width: 5.5em; }
+
+/* ------------------------------------------------------------- support bundle */
+
+/* A support case: each reply shown in the administrator's names, and the
+   answer they write put into the case's placeholders, ready to copy. */
+.support-reply { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; }
+.support-key-text {
+  display: block; width: 100%; box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12px; white-space: pre; overflow: auto;
+  background: var(--panel-2, rgba(127, 127, 127, 0.08)); color: inherit;
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px;
+}
+
+/* One file of a support bundle, as it would be sent: plain text, wrapped. */
+.support-file {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--panel-2, rgba(127, 127, 127, 0.08));
+  color: inherit;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  max-height: 520px;
+  overflow: auto;
+}
+
+/* Get support, the feedback form: the composed e-mail, to copy into webmail. */
+.feedback-text { width: 100%; font-family: ui-monospace, monospace; font-size: 0.85rem; }
+#feedback .radio { display: block; margin: 2px 0; }
+#feedback fieldset { border: 0; padding: 0; margin: 0 0 12px; }

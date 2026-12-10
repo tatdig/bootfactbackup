@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+# Setuptools' scratch build directory. `pip install` leaves a stale copy of the
+# package here; nothing imports it, but it confuses greps and can be mistaken
+# for the real source, so it should not be tracked.
+build/
+dist/
+
+# Development-only scratch: local config, logs, test storage, container store.
+.local/
+.podman/
+.tmp/
+.pip-cache/
+
+# Backend runtime state when running outside systemd.
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+# Captured runtime output. The probe *scripts* under scratch/ are evidence and
+# belong here; their logs are output, and one of them is a notification probe
+# capture that would otherwise be read as configuration.
+*.log
+*.raw
+*.raw.partial
+
+# Editor / OS noise
+*.swp
+.DS_Store
+
+# Written into the package by whatever installs it (vmbackup.build); never committed.
+backend/vmbackup/_build.py

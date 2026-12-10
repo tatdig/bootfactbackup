@@ -1,0 +1,136 @@
+#!/bin/bash
+# Prepare a restore desk for operator tunnel keys (vmbackup-desk-access). As root:
+#
+#   vmbackup-desk-access-setup MANAGER_ADDRESS 'ssh-ed25519 AAAA... desk-access'
+#   vmbackup-desk-access-setup --rdp-behind-tunnel [DESK_USER]     (after a tunnel test)
+#
+# MANAGER_ADDRESS is where this desk sees the manager connect from (the same
+# address the scan key's from= names). Idempotent; nothing here touches xrdp, so
+# RDP keeps working exactly as before until it is moved behind the tunnel.
+#
+# - `tunnel`: a system account with no shell and no home, whose keys live in a
+#   root-owned file (/etc/vmbackup-desk/tunnel_keys) it cannot change. sshd lets it
+#   forward to 127.0.0.1:3389 and nothing else: no shell, no tty, no other port.
+# - root: reachable only by the manager's desk-access key, from the manager's
+#   address, and only to run `vmbackup-desk-access exchange` (PermitRootLogin
+#   forced-commands-only). Root had no keys before, so nothing is taken away.
+set -euo pipefail
+
+# --rdp-behind-tunnel [DESK_USER]: the second step, once a tunnel key has been
+# proven. xrdp listens on 127.0.0.1 only, so the desktop is reached through a
+# tunnel key and nothing else, and still asks for DESK_USER's password (admin by
+# default; decided 2026-10-15: key *and* password). The login box opens with the
+# user filled in. Files cannot leave the desk: no drive sharing, and the clipboard
+# carries no files out (text does). The previous xrdp.ini and sesman.ini are kept
+# as *.before-tunnel.
+if [ "${1:-}" = "--rdp-behind-tunnel" ]; then
+  DESK_USER=${2:-admin}
+  [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+  id -u "$DESK_USER" >/dev/null || { echo "no user $DESK_USER" >&2; exit 1; }
+  # Restarting xrdp makes sesman forget open desktops: the next sign-in starts a
+  # second one, which XFCE ends at once (one session per user). Seen 2026-10-15.
+  if pgrep -f '^/usr/lib/xorg/Xorg :[0-9]+ .*-config xrdp/xorg.conf' >/dev/null; then
+    echo "STOPPED: an RDP desktop is open; sign it out (or end it: loginctl terminate-session ...) first" >&2
+    exit 1
+  fi
+  INI=/etc/xrdp/xrdp.ini
+  [ -f "$INI.before-tunnel" ] || cp -a "$INI" "$INI.before-tunnel"
+  python3 - "$INI" "$DESK_USER" <<'PY2'
+import re, sys
+path, user = sys.argv[1], sys.argv[2]
+text = open(path).read()
+text = re.sub(r"(?m)^port=.*$", "port=tcp://.:3389", text, count=1)
+start = text.index("[Xorg]\n")
+end = text.find("\n[", start + 1)
+end = len(text) if end < 0 else end
+section = re.sub(r"(?m)^username=.*$", f"username=ask{user}", text[start:end])
+text = text[:start] + section + text[end:]
+# No drive redirection: a shared PC drive is a way for files to leave the desk.
+text, n = re.subn(r"(?m)^rdpdr=.*$", "rdpdr=false", text, count=1)
+assert n == 1, "xrdp.ini has no rdpdr= line"
+open(path, "w").write(text)
+PY2
+  # Files never leave the desk through the clipboard; text and images still do,
+  # and nothing is restricted from the operator's PC to the desk (decided 2026-10-15).
+  SES=/etc/xrdp/sesman.ini
+  [ -f "$SES.before-tunnel" ] || cp -a "$SES" "$SES.before-tunnel"
+  grep -q '^RestrictOutboundClipboard=' "$SES" || { echo "sesman.ini has no RestrictOutboundClipboard= line" >&2; exit 1; }
+  sed -i 's/^RestrictOutboundClipboard=.*/RestrictOutboundClipboard=file/' "$SES"
+  # root never gets a desktop: its break-glass password is for the console only
+  # (Hardening 4, step 4d).
+  grep -q '^AllowRootLogin=' "$SES" || { echo "sesman.ini has no AllowRootLogin= line" >&2; exit 1; }
+  sed -i 's/^AllowRootLogin=.*/AllowRootLogin=false/' "$SES"
+  systemctl restart xrdp
+  for _ in 1 2 3 4 5 6 7 8 9 10; do ss -ltnH 'sport = :3389' | grep -q . && break; sleep 1; done
+  LISTEN=$(ss -ltnH 'sport = :3389' | awk '{print $4}' | tr '\n' ' ')
+  [ "$LISTEN" = "127.0.0.1:3389 " ] || { echo "STOPPED: xrdp listens on '$LISTEN', not 127.0.0.1:3389 only" >&2; exit 1; }
+  grep -qx 'RestrictOutboundClipboard=file' "$SES" && grep -qx 'rdpdr=false' "$INI" \
+    || { echo "STOPPED: the clipboard/drive limits are not in place" >&2; exit 1; }
+  grep -qx 'AllowRootLogin=false' "$SES" || { echo "STOPPED: root may still sign in over RDP" >&2; exit 1; }
+  echo "RDP is behind the tunnel: xrdp on 127.0.0.1:3389 only, still asking for $DESK_USER's password;"
+  echo "files cannot leave the desk (no drive sharing, no file copy out); text copy works both ways; no root desktop"
+  exit 0
+fi
+
+MANAGER=${1:?usage: vmbackup-desk-access-setup MANAGER_ADDRESS PUBLIC_KEY}
+PUBKEY=${2:?usage: vmbackup-desk-access-setup MANAGER_ADDRESS PUBLIC_KEY}
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+[[ "$MANAGER" =~ ^[0-9.]+$ ]] || { echo "MANAGER_ADDRESS must be an IPv4 address" >&2; exit 1; }
+read -r KTYPE KBODY _ <<<"$PUBKEY"
+[ "$KTYPE" = "ssh-ed25519" ] && [ -n "$KBODY" ] || { echo "PUBLIC_KEY must be an ssh-ed25519 public key" >&2; exit 1; }
+[ -x /usr/local/sbin/vmbackup-desk-access ] || { echo "install /usr/local/sbin/vmbackup-desk-access first" >&2; exit 1; }
+
+id -u tunnel >/dev/null 2>&1 \
+  || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tunnel
+install -d -m 0755 -o root -g root /etc/vmbackup-desk
+[ -f /etc/vmbackup-desk/tunnel_keys ] || install -m 0644 -o root -g root /dev/null /etc/vmbackup-desk/tunnel_keys
+
+CONF=/etc/ssh/sshd_config.d/20-bootfact-desk.conf
+cat > "$CONF.new" <<'EOF'
+# Written by vmbackup-desk-access-setup (Bootfact Backup).
+# root: only the manager's desk-access key, which runs one fixed command.
+PermitRootLogin forced-commands-only
+
+# Operators' tunnel keys: a forward to this desk's RDP port and nothing else.
+Match User tunnel
+    AuthorizedKeysFile /etc/vmbackup-desk/tunnel_keys
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:3389
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTTY no
+    ForceCommand /usr/sbin/nologin
+# Ends the block above: this file is included at the top of sshd_config, and
+# without it every line after the Include would apply to `tunnel` alone.
+Match all
+EOF
+mv "$CONF.new" "$CONF"
+chmod 0644 "$CONF"
+
+install -d -m 0700 -o root -g root /root/.ssh
+touch /root/.ssh/authorized_keys
+chmod 0600 /root/.ssh/authorized_keys
+grep -v ' vmbackup-manager:desk-access$' /root/.ssh/authorized_keys > /root/.ssh/.ak.tmp || true
+printf 'restrict,from="%s",command="/usr/local/sbin/vmbackup-desk-access exchange" %s %s vmbackup-manager:desk-access\n' \
+  "$MANAGER" "$KTYPE" "$KBODY" >> /root/.ssh/.ak.tmp
+cat /root/.ssh/.ak.tmp > /root/.ssh/authorized_keys && rm -f /root/.ssh/.ak.tmp
+
+# sshd's checks want its privilege separation folder, which Ubuntu 24.04 makes only
+# while sshd runs (socket-activated): the desk installed again after a reboot
+# failed here, found on the KVM desk.
+install -d -m 0755 /run/sshd
+sshd -t
+# Proved before it is used: tunnel is fenced, everyone else is as before.
+T=$(sshd -T -C user=tunnel,host=x,addr=192.0.2.1)
+A=$(sshd -T -C user=admin,host=x,addr=192.0.2.1)
+grep -qx 'authorizedkeysfile /etc/vmbackup-desk/tunnel_keys' <<<"$T"
+grep -qx 'permitopen 127.0.0.1:3389' <<<"$T"
+grep -qx 'permittty no' <<<"$T"
+grep -qx 'permitopen any' <<<"$A"
+grep -qx 'permittty yes' <<<"$A"
+grep -q '^authorizedkeysfile .ssh/authorized_keys' <<<"$A"
+grep -qx 'permitrootlogin forced-commands-only' <<<"$A"
+# A running sshd re-reads it; an idle one (socket-activated) reads it at the next connection.
+systemctl try-reload-or-restart ssh
+echo "desk access ready: tunnel account, sshd fence, the manager's key for root (one command)"

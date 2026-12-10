@@ -1,0 +1,49 @@
+[Unit]
+Description=vmbackup docker agent: claim and run jobs the manager dispatched
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target remote-fs.target docker.service
+Wants=network-online.target
+# The repository's share. Without it a capture would fill the local disk under
+# the mount point instead, so the job does not start at all.
+# The repository's mount, from site.yaml: never a path written here, so a
+# storage move edits no unit (and an update cannot put the old one back).
+# Wants, not Requires: a guard that cannot mount a dead share must not stop the
+# runner, or the storage move that replaces the share could never run. Each job
+# that touches the repository is refused by the runner itself instead.
+Wants=vmbackup-repository-mount.service
+After=vmbackup-repository-mount.service
+
+[Service]
+Type=oneshot
+# Root, because a capture reads the Docker socket and every volume, which is
+# root on this host anyway. The manager reaches this only through the forced
+# command that queues a job document; it never runs anything here directly.
+User=root
+Group=root
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/vmbackup/venv/bin/python /usr/local/bin/vmbackup-site-jobs.py run
+SuccessExitStatus=0
+# One tick runs every queued job in turn (a night's captures back to back),
+# so this limit covers all of them: a storage move alone may copy for 3 h
+# (STORAGE_COPY_TIMEOUT) and then re-read every run. 90 minutes killed one
+# mid-copy on 2026-10-07; each job keeps its own, tighter limits inside.
+TimeoutStartSec=21600
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+# No RestrictSUIDSGID: a restore unpacks volumes with their modes as captured, and
+# it made the kernel refuse every setgid one - docker-gitlab's restore check failed
+# on its volume root (rwxr-sr-x, 2026-10-28). It adds nothing for a root unit that
+# holds the Docker socket.
+# /mnt stays writable under ProtectSystem=full; no mount path here, which a move
+# would leave stale (a missing ReadWritePaths path stops the unit starting).
+ReadWritePaths=/var/lib/vmbackup /var/log/vmbackup
+
+[Install]
+WantedBy=multi-user.target

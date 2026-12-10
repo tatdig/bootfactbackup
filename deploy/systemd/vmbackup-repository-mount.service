@@ -1,0 +1,18 @@
+[Unit]
+Description=Bootfact agent: mount the repository the site config declares
+Documentation=file:///opt/vmbackup/README.md
+# What RequiresMountsFor=<path> did in each unit, from site.yaml instead:
+# a storage move switches the declaration, and this guard follows it. Every
+# service that touches the repository Requires and is After this unit; it runs
+# again at each of their starts (no RemainAfterExit), so a share that dropped is
+# mounted again or the service does not start - never writes onto this disk.
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+# No sandbox: the mount must be in the machine's namespace, where every other
+# service sees it (a mount made inside a sandboxed unit stays inside it).
+ExecStart=/opt/vmbackup/venv/bin/python /usr/local/bin/vmbackup-site-jobs.py mount-repository
+TimeoutStartSec=300

@@ -1,0 +1,16 @@
+[Unit]
+Description=Release open backups, scans and the recovery share before the repositories are unmounted
+# Started after the NAS mounts and the network, so at shutdown it is stopped
+# before them: open backups are closed while the shares can still answer.
+After=remote-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/bin/vmbackup-release
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

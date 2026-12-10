@@ -1,0 +1,12 @@
+[Unit]
+Description=Bootfact: the weekly malware scan of this machine's own system, tried hourly
+
+[Timer]
+# Hourly, and the scan runs only once its last is a week old (--if-due), when the
+# machine is not busy and (an agent) its next backup is further off than a scan
+# takes: so it lands in the first idle hour, between the night's backups.
+OnCalendar=*-*-* *:20
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

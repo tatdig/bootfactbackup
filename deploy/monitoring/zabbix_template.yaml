@@ -1,0 +1,2659 @@
+# Zabbix 7.4 template for the vmbackup appliance. Import with
+#   Data collection -> Templates -> Import
+#
+# Generated to match the 7.4 export format exactly. Three things about it are
+# not guessable from the documentation, and each cost a failed import:
+#   * there is no template-level 'triggers' in the 7.x schema - a trigger is
+#     nested in the item it belongs to, a trigger prototype in its rule;
+#   * the preprocessing constant is BOOL_TO_DECIMAL, not the API's
+#     BOOLEAN_TO_DECIMAL;
+#   * DISCARD_VALUE takes no error_handler_params (only custom handlers do).
+zabbix_export:
+  version: '7.4'
+  template_groups:
+  - uuid: 24930f35586e43f4879c6cf971ef6948
+    name: Templates/Applications
+  templates:
+  - uuid: 407bceabe36746b5a6fd5475b39788bd
+    template: Bootfact Backup by Zabbix agent
+    name: Bootfact Backup by Zabbix agent
+    description: 'Monitors the vmbackup appliance.
+
+
+      Everything comes from one read-only local request, vmbackup.monitor, which the agent fetches from
+      the appliance API on 127.0.0.1. The API token is deliberately not used: the monitoring endpoint
+      has its own token and can only read.
+
+
+      The alarm that matters is ''overdue'': a VM that has a schedule and no successful backup within
+      its own schedule gap plus a grace period. A Monday/Wednesday/Friday schedule is not overdue on Saturday;
+      a daily one is.'
+    groups:
+    - name: Templates/Applications
+    items:
+    - uuid: 395e3de8c314431fafa740798a964569
+      name: 'VMBackup: monitoring snapshot'
+      type: ZABBIX_ACTIVE
+      key: vmbackup.monitor
+      delay: 1m
+      history: 7d
+      value_type: TEXT
+      description: The whole appliance snapshot as JSON. Everything else depends on it.
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 09dde1414fa44a21a5b2741c11a908ec
+        expression: nodata(/Bootfact Backup by Zabbix agent/vmbackup.monitor,10m)=1
+        name: 'VMBackup: appliance is not reporting'
+        priority: HIGH
+        description: No snapshot for 10 minutes. The agent is down, the API is down, or the monitoring
+          token has become unreadable.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 8eb5733b262844df9118c4e2e242def7
+      name: 'VMBackup: service status'
+      type: DEPENDENT
+      key: vmbackup.service.status
+      value_type: TEXT
+      description: Whether the API reports itself healthy.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.service.status
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: c42d4477b13c434cb9906914a2c93383
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.service.status)<>"ok"
+        name: 'VMBackup: service is degraded'
+        priority: AVERAGE
+        description: The API is up but reports a configuration or endpoint problem.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 83a8cd5f64ff4d3d9e37e1749df06bad
+      name: 'VMBackup: worker running'
+      type: DEPENDENT
+      key: vmbackup.worker.running
+      value_type: UNSIGNED
+      description: Whether the job queue's worker thread is alive.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.service.worker_running
+      - type: BOOL_TO_DECIMAL
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: e44b7685709f41b2a0d8915f39673db1
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.worker.running)=0
+        name: 'VMBackup: backup worker is not running'
+        priority: DISASTER
+        description: The queue has no live worker, so every job behind it will never run. Backups are
+          silently stopping.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: ac006af55b2b421a85bbae0a3d32b6b5
+      name: 'VMBackup: queued jobs'
+      type: DEPENDENT
+      key: vmbackup.queue.depth
+      value_type: UNSIGNED
+      description: Jobs waiting to run.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.service.queue_depth
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: ce92199ff80c49e2815f2a204a3a08ca
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.queue.depth)>{$VMBACKUP.QUEUE.MAX}
+        name: 'VMBackup: backup queue is backing up'
+        priority: WARNING
+        description: More jobs are waiting than the appliance can retire, so runs are starting to overlap
+          their schedule window.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 077c1a84477a496a91df2b80239cf5b6
+      name: 'VMBackup: repository free space'
+      type: DEPENDENT
+      key: vmbackup.repo.free
+      value_type: UNSIGNED
+      units: B
+      description: Free space on the filesystem holding the repository.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.repository.free_bytes
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 2ee553296d764692960be746e3fc4e68
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.repo.free)<{$VMBACKUP.REPO.FREE.MIN}
+          or last(/Bootfact Backup by Zabbix agent/vmbackup.repo.used.percent)>{$VMBACKUP.REPO.USED.MAX.PCT}
+        name: 'VMBackup: repository is running out of space'
+        priority: HIGH
+        description: A full repository fails every backup that follows it, including the ones that would
+          have replaced old images.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: e17d15c842fd41679fceba35b643fc23
+      name: 'VMBackup: repository growth'
+      type: DEPENDENT
+      key: vmbackup.repo.growth.per.day
+      value_type: FLOAT
+      units: B
+      description: Net bytes the repository gains per day, averaged over the days of history
+        inside the window. Negative when removals outweighed new images, which is what a
+        retention prune looks like. Free space alone says nothing about direction; this is the
+        number that decides whether a volume is filling.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.growth.bytes_per_day
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 06ba49dd35f740498cecce2f0971b52b
+      name: 'VMBackup: repository full in'
+      type: DEPENDENT
+      key: vmbackup.repo.full.in.days
+      value_type: FLOAT
+      units: d
+      description: Days until the repository filesystem is full at the current rate. -1 means
+        no projection - the repository is not growing, there are fewer than two days of history
+        to average, the filesystem could not be read, or the date would be more than a century
+        away. Compare it with {$VMBACKUP.REPO.FULL.WITHIN.DAYS}; a negative value must not fire.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.growth.days_to_full
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: a69043caf8e74e3f9dfbe1661041439c
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.repo.full.in.days)>=0
+          and last(/Bootfact Backup by Zabbix agent/vmbackup.repo.full.in.days)<={$VMBACKUP.REPO.FULL.WITHIN.DAYS}
+        name: 'VMBackup: repository will fill soon at the current rate'
+        priority: WARNING
+        description: At the rate of the last days of backups the repository runs out of space
+          within the configured horizon. Free space has not run out yet - this is the warning
+          that arrives before the failures do. Raise retention, move the repository, or extend
+          the volume. Both halves of the expression read the same item, so the trigger cannot
+          see a mixture of polls.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 65ff2c1309f44cd5a3e4e78a205971c9
+      name: 'VMBackup: repository used'
+      type: DEPENDENT
+      key: vmbackup.repo.used.percent
+      value_type: FLOAT
+      units: '%'
+      description: How full the repository filesystem is.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.repository.used_percent
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: a4d6257e542f402e851075019ba9656b
+      name: 'VMBackup: VMs overdue'
+      type: DEPENDENT
+      key: vmbackup.vms.overdue
+      value_type: UNSIGNED
+      description: How many scheduled VMs have no recent successful backup.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.vms_overdue
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: bfaff61844384653afe8301c26424950
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vms.overdue)>0
+        name: 'VMBackup: one or more VMs are overdue for backup'
+        priority: HIGH
+        description: At least one scheduled VM has gone longer than its own schedule allows without a
+          successful backup.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 348ab587e9bf46ba9ee4578939538546
+      name: 'VMBackup: VMs with a leftover backup snapshot'
+      type: DEPENDENT
+      key: vmbackup.snapshots.orphan
+      value_type: UNSIGNED
+      description: How many VMs still carry a temporary snapshot this appliance took and did not manage
+        to remove. The next backup of such a VM refuses to start, so this is the alarm that arrives
+        before the failure rather than with it. Read from local state, so it is reported whether or
+        not vSphere can be reached.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.snapshots_orphan
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: e5be650e244c4f209bef359480b19ff6
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.snapshots.orphan)>0
+        name: 'VMBackup: a leftover backup snapshot is blocking a VM'
+        priority: HIGH
+        description: At least one VM has a temporary backup snapshot that was not removed, which will
+          make its next backup refuse to start. Remove it with 'vmbackup snapshot --remove <vm>' on
+          the appliance, or see 'vmbackup snapshot --orphans' for the list.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 8922ab4e64e944fea26e910df1f8bea8
+      name: 'VMBackup: boot verification enabled'
+      type: DEPENDENT
+      key: vmbackup.bootchecks.enabled
+      value_type: UNSIGNED
+      description: '1 when a scratch datastore is configured for boot checks. Informational: no alarm hangs
+        off it, because a check is run deliberately rather than on a cadence.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.bootchecks.enabled
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: ea859e69701f4a76bc93a032430b8e59
+      name: 'VMBackup: VMs boot-checked'
+      type: DEPENDENT
+      key: vmbackup.bootchecks.checked
+      value_type: UNSIGNED
+      description: 'How many VMs have a recorded boot check. A check restores a backup into a throwaway VM,
+        powers it on with its network adapters disconnected, and waits for VMware Tools to report
+        from inside the guest. Informational.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.bootchecks.checked
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 0f98a19dafa841568d935d6f6736edc0
+      name: 'VMBackup: VMs that booted'
+      type: DEPENDENT
+      key: vmbackup.bootchecks.passed
+      value_type: UNSIGNED
+      description: 'VMs whose newest boot check saw the guest answer: VMware Tools running and the operating
+        system reporting itself running. Informational.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.bootchecks.passed
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: dd00b0ea828b4b15a13a5ae8569a1559
+      name: 'VMBackup: VMs that did not boot'
+      type: DEPENDENT
+      key: vmbackup.bootchecks.failed
+      value_type: UNSIGNED
+      description: 'VMs whose newest boot check proved the machine does not come up: it powered on and nothing
+        inside it answered, or it powered itself off. Not a transient event; it is a standing fact
+        about the newest backup of that VM, and it stays until a later check passes. Run
+        ''vmbackup bootcheck <vm>'' or open the Boot checks page for the evidence.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.bootchecks.failed
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: f6ce5300fe3040b3b60e7f3b25dc3ac0
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.bootchecks.failed)>0
+        name: 'VMBackup: a restored machine did not boot'
+        priority: HIGH
+        description: 'At least one VM''s newest boot check proved that its backup does not produce a machine
+          that comes up. That VM''s newest chain is suspect. The alarm clears when a later check
+          passes.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 52fff4af3d3a4cac8bbb1f61378c7126
+      name: 'VMBackup: VMs with no backup proved to boot'
+      type: DEPENDENT
+      key: vmbackup.bootchecks.no_known_good
+      value_type: FLOAT
+      description: 'VMs this appliance holds backups of, none of which a boot check has passed. Retention keeps the chain of the newest run proved to boot whatever its count says; with none proved it has nothing to protect and prunes by count, so two bad nights could leave no good backup. Boot-check a current backup (''vmbackup bootcheck <vm>''). -1 means boot checks are not set up on this appliance.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.bootchecks.no_known_good
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 79a49d9046bf466aa75f04783cc2108d
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.bootchecks.no_known_good)>0
+        name: 'VMBackup: a VM has no backup proved to boot'
+        priority: AVERAGE
+        description: 'At least one VM held here has no stored backup that a boot check passed, so retention has no known-good run to keep. /monitor names them (bootchecks.no_known_good_vms). Boot-check a current backup; the alarm clears when one passes.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 58aa8dad30bc462d86693e55d995acd5
+      name: 'VMBackup: boot checks that proved nothing'
+      type: DEPENDENT
+      key: vmbackup.bootchecks.inconclusive
+      value_type: UNSIGNED
+      description: 'VMs whose newest boot check was inconclusive: the VM powered on but nothing inside could
+        be asked, which is what a guest without VMware Tools looks like. Informational,
+        deliberately without a trigger, because calling it a failure would train an operator to
+        ignore the alarm and the fix is to install Tools in the guest rather than to restore
+        anything.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.bootchecks.inconclusive
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 1c6f0af279d2464d94324ddefeb06cf2
+      name: 'VMBackup: stored images with no data map'
+      type: DEPENDENT
+      key: vmbackup.reading.unmapped
+      value_type: UNSIGNED
+      description: 'Stored images with no data map beside them. An image is a sparse raw file and this
+        share''s SEEK_HOLE reports whole files as data, so an unmapped one is read at its apparent
+        size - measured here at 1,515 GiB of reads to touch 157 GiB, which is what the nightly
+        sweep and (until it is mapped) every restore pays. Informational rather than an alarm: the
+        repository verifies correctly either way, just slowly. Build them with ''vmbackup extents
+        --scan'' on the appliance, and watch this fall to zero.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.reading_unmapped
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: c57507262e614aebb5b5bdf0d0a25ed0
+      name: 'VMBackup: interrupted restores that may have left a VM'
+      type: DEPENDENT
+      key: vmbackup.leftovers.suspects
+      value_type: UNSIGNED
+      description: 'Interrupted restores that asked for a new VM and that nobody has looked at since. A
+        restore registers its VM before writing the disks, so a run killed in between leaves it
+        registered, powered off and incomplete. This is a local count: whether the VM is really
+        there takes a vSphere lookup, which ''vmbackup leftovers'' or doctor does - and a scan
+        that finds nothing clears the count, so it is not a permanent alarm about a restore that
+        cleaned up after itself. Informational for the same reason: a failed restore that left
+        nothing behind is already announced as a failed job.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.leftovers_suspects
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 4c82fbf4c301452fa0122ffcae37c5e5
+      name: 'VMBackup: integrity scrub problems'
+      type: DEPENDENT
+      key: vmbackup.scrub.problems
+      value_type: UNSIGNED
+      description: 'Stored images that failed the last completed integrity scrub: a digest mismatch,
+        a file gone with no recorded removal, or a file that could not be read. DISASTER rather
+        than HIGH because an overdue backup means you have no fresh copy, while this means the
+        copy you are relying on is not restorable. A scrub that failed to run reports 0 here and
+        1 in scrub.failed; it is not a clean result.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.scrub_problems
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 6f7844e101c04b55af82ecd551147614
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.scrub.problems)>0
+        name: 'VMBackup: stored images failed integrity verification'
+        priority: DISASTER
+        description: At least one stored image does not match the digest recorded when it was written,
+          or has disappeared with no recorded removal. A backup you are counting on may not be
+          restorable. Run 'vmbackup verify' on the appliance for the detail, and treat the newest
+          good chain as the recovery point.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: d1e192323c624fddbbe1fa535a1bf9f0
+      name: 'VMBackup: integrity scrub failed'
+      type: DEPENDENT
+      key: vmbackup.scrub.failed
+      value_type: UNSIGNED
+      description: 1 when the last integrity scrub did not finish, for example because the repository
+        was unreadable or the appliance restarted mid-run.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.scrub_failed
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 7e40de7b1a09480a882e6f3f90dde7c1
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.scrub.failed)=1
+        name: 'VMBackup: integrity verification is not completing'
+        priority: AVERAGE
+        description: The scheduled scrub ran but did not finish, so the repository is not being
+          verified. The cause is usually environmental (the repository is not mounted) rather than
+          a bad image. The scrub status detail on the appliance names the error.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 10afec2ff35f4101b6ebc19747e4739e
+      name: 'VMBackup: integrity scrub overdue'
+      type: DEPENDENT
+      key: vmbackup.scrub.overdue
+      value_type: UNSIGNED
+      description: 1 when the scrub schedule has passed a slot that has not been covered, by more
+        than the appliance's grace period. Suppressed while the repository is empty, because there
+        is then nothing to verify.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.scrub_overdue
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 800d0a7668684e04842b9e4f9d9f0dcf
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.scrub.overdue)=1
+        name: 'VMBackup: integrity verification has not run'
+        priority: WARNING
+        description: The repository has not been checked for longer than its schedule allows. The
+          backups may be fine; what has been lost is the assurance that they are. Often the scrub
+          is waiting for a long backup to finish, or the API service is not running.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 6467984af33b4e99b9fc1472812ce18c
+      name: 'VMBackup: integrity scrub checked'
+      type: DEPENDENT
+      key: vmbackup.scrub.checked
+      value_type: UNSIGNED
+      description: How many images the last completed scrub read.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.scrub.checked
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 1b2d13e56fc34e908b45fbb355538ef8
+      name: 'VMBackup: integrity scrub age'
+      type: DEPENDENT
+      key: vmbackup.scrub.age
+      value_type: UNSIGNED
+      units: s
+      description: Seconds since the last completed scrub. Empty before the first one.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.scrub.last_age_seconds
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: f4fef917a14347cbb69044fc4bf9f51e
+      name: 'VMBackup: images awaiting verification'
+      type: DEPENDENT
+      key: vmbackup.scrub.images
+      value_type: UNSIGNED
+      description: Stored images currently present in the repository.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.scrub.images_to_verify
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 2b34e68c052e4c47b8f363bd6615532f
+      name: 'VMBackup: last integrity sweep took'
+      type: DEPENDENT
+      key: vmbackup.scrub.seconds
+      value_type: FLOAT
+      units: s
+      description: 'How long the last integrity sweep took, in seconds. Every stored image is a sparse raw
+        file and this share''s SEEK_HOLE reports whole files as data, so without a data map beside
+        each image the sweep reads the apparent size - measured here at 9,733 s (2h42m) before the
+        maps existed and 904 s (15 min) after. This is the item that says whether checking the
+        repository still fits in a night: it grows with the data, and it jumps if the maps are
+        lost or a repository is copied without them.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.scrub.seconds
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: d0049db4a62649f48337ae88b5800a5b
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.scrub.seconds)>{$VMBACKUP.SCRUB.SECONDS.MAX}
+        name: 'VMBackup: the integrity sweep is taking too long'
+        priority: WARNING
+        description: 'The last sweep needed longer than this threshold allows. It is a warning rather than a
+          failure, because the sweep still finished and the repository is still verified - but a
+          sweep that no longer fits its window stops being a nightly check. The usual cause is reads
+          of holes: every stored image should have a data map beside it (vmbackup extents reports
+          coverage), and a repository copied without them reads apparent sizes again.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 8156e76a28bd47aebd8bff809e5e1a66
+      name: 'VMBackup: repository bytes held as a duplicate'
+      type: DEPENDENT
+      key: vmbackup.repository.duplicate.bytes
+      value_type: UNSIGNED
+      units: B
+      description: 'Bytes the repository holds as a second copy of content it already has. Retention keeps the
+        newest two chains and every chain begins with a full, so a VM whose disk does not change
+        between fulls stores the same bytes again - measured here at 56.14 GiB, 36% of the
+        repository, across two VMs. Informational rather than an alarm: the copies are valid
+        backups of the newest chain, they are simply not needed twice. What to do about it is a
+        storage decision (compression halves both copies; not writing the second would remove
+        one), and doctor names the VMs and the size.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.held_duplicate_bytes
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 4ab9253644074399b7f51b12c91b8eb1
+      name: 'VMBackup: notifications undeliverable'
+      type: DEPENDENT
+      key: vmbackup.notify.failed
+      value_type: UNSIGNED
+      description: 'Notifications the appliance gave up trying to deliver. This is the one that matters,
+        because it means the appliance cannot reach anybody - so the failure notifications themselves
+        are not arriving.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.notify_failed
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: a30a80a8c2b342b3be5c57a4523ccb22
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.notify.failed)>0
+        name: 'VMBackup: notifications are not being delivered'
+        priority: HIGH
+        description: At least one notification could not be delivered after every retry, so the
+          appliance is not reaching its mail relay or webhook and failures are going unreported.
+          Zabbix is the backstop until this is fixed. Run 'vmbackup notify --list' on the appliance
+          for the transport error.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 9bbaa58254dc49b9a7b3a45dc162e9a5
+      name: 'VMBackup: notifications queued'
+      type: DEPENDENT
+      key: vmbackup.notify.pending
+      value_type: UNSIGNED
+      description: Notifications waiting to be delivered, including those waiting for a retry.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.notify_pending
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 5ae37975f998434e811456c463531b44
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.notify.pending)>{$VMBACKUP.NOTIFY.PENDING.MAX}
+        name: 'VMBackup: notification delivery is backing up'
+        priority: WARNING
+        description: More messages are waiting than the appliance is managing to deliver, so the
+          relay or webhook is failing slowly rather than outright.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 966b170f7326450c9a7a70381e14efd7
+      name: 'VMBackup: notifications enabled'
+      type: DEPENDENT
+      key: vmbackup.notify.enabled
+      value_type: UNSIGNED
+      description: 1 when the appliance has a working transport, so a failure would actually be
+        reported. Informational on its own, because switching notifications off is a legitimate
+        choice - but it is what makes a silent appliance explicable rather than mysterious.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.notifications.enabled
+      - type: BOOL_TO_DECIMAL
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: d0fb0d7208cd455593b40a704911f9a3
+      name: 'VMBackup: last notification sent'
+      type: DEPENDENT
+      key: vmbackup.notify.last_sent
+      value_type: UNSIGNED
+      units: s
+      description: Seconds since the last successful delivery. Empty when nothing has ever been sent,
+        which is normal on a healthy appliance that has had nothing to report.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.notifications.last_sent_age_seconds
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: edfad1fab1794b7593662f310c23d4ac
+      name: 'VMBackup: appliance backup enabled'
+      type: DEPENDENT
+      key: vmbackup.appliance_backup.enabled
+      value_type: UNSIGNED
+      description: 1 when the appliance backs up its own catalogue - its SQLite history, its configuration,
+        its secrets and a dump of the web database - into the repository. Informational on its own,
+        because switching it off is a legitimate choice, but it is what makes a quiet count or age
+        explicable rather than mysterious.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.appliance_backup.enabled
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 8f92f355820641fabcb63f0dca3c62eb
+      name: 'VMBackup: appliance backup schedule'
+      type: DEPENDENT
+      key: vmbackup.appliance_backup.schedule
+      value_type: TEXT
+      description: The appliance's own backup schedule as the appliance describes it, for example '03:30
+        on daily', or 'disabled'. Informational; the overdue item is the alarm.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.appliance_backup.schedule
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 224afe94b4b44c38beaf58ae5eff3ad6
+      name: 'VMBackup: appliance backup bundles'
+      type: DEPENDENT
+      key: vmbackup.appliance_backup.count
+      value_type: UNSIGNED
+      description: 'How many bundles of the appliance''s own catalogue are on the share. 0 can mean
+        the backup has never run - or that the share is unreachable and the appliance cannot see the
+        bundles it wrote before, which is why this is read together with age_seconds, which is 0 in
+        both cases. Informational: a bare 0 is a statement of fact, and the alarm for a missing bundle is
+        unprotected, which also knows whether the backup is enabled.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.appliance_backup.count
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 1da57412bc18496480e86c3ba33e636f
+      name: 'VMBackup: appliance backup age'
+      type: DEPENDENT
+      key: vmbackup.appliance_backup.age_seconds
+      value_type: UNSIGNED
+      units: s
+      description: Seconds since the newest bundle of the appliance's own catalogue was written. 0 when
+        there is none, so a plain threshold trigger cannot fire before the first bundle exists; the
+        never-backed-up case is the unprotected item. A single-item trigger is correct here because
+        0 never exceeds the threshold, so the count > 0 half of 'stale and non-empty' is not needed.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.appliance_backup.age_seconds
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: aab285a3648a4d279d8ba49be66c9282
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.appliance_backup.age_seconds)>{$VMBACKUP.APPLIANCE.AGE.MAX}
+        name: 'VMBackup: the appliance''s own backup is stale'
+        priority: HIGH
+        description: The newest bundle of the appliance's own catalogue is older than
+          {$VMBACKUP.APPLIANCE.AGE.MAX}. The appliance could rebuild a failed VM but not itself. Its
+          job history, its configuration and its secrets only exist as this bundle. A schedule that
+          has not run, a share that is full, or a run that keeps failing all look like this from the
+          outside; check the failed and overdue items and the appliance backup log for which.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 4d9877f1d4204aa0a4582d121cc7cb5f
+      name: 'VMBackup: appliance backup failed'
+      type: DEPENDENT
+      key: vmbackup.appliance_backup.failed
+      value_type: UNSIGNED
+      description: 1 when the most recent run of the appliance's own backup failed. The previous bundle
+        is still restorable.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.appliance_backup.failed
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 9b26a69f017e466b80ea4a892f416c6f
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.appliance_backup.failed)=1
+        name: 'VMBackup: the last appliance backup failed'
+        priority: HIGH
+        description: The appliance's own catalogue did not make it to the share on its last run - the
+          share was unreachable or full, the web database dump failed, or a bundle did not verify.
+          The appliance can still rebuild a VM, but it cannot rebuild itself from the newest bundle.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 84d35b1e89ee4fb28e19d4ebaa435b3d
+      name: 'VMBackup: appliance backup overdue'
+      type: DEPENDENT
+      key: vmbackup.appliance_backup.overdue
+      value_type: UNSIGNED
+      description: 1 when a scheduled slot for the appliance's own backup has passed without a run
+        covering it, past the appliance's grace period. 0 while the backup is disabled.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.appliance_backup.overdue
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 9a532c6648274b8b8e7f959d6bffa27c
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.appliance_backup.overdue)=1
+        name: 'VMBackup: the appliance backup schedule came due and did not run'
+        priority: WARNING
+        description: The appliance has an enabled schedule for backing up its own catalogue and the
+          slot has passed without a run. The cause is usually the API service not running or the
+          scheduler waiting on a long job; the bundle on the share is still the old one, so nothing
+          is lost yet, but the recovery point is not moving.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 7ba165ece2ec4b72ad1eb071f2b9edda
+      name: 'VMBackup: appliance backup unprotected'
+      type: DEPENDENT
+      key: vmbackup.appliance_backup.unprotected
+      value_type: UNSIGNED
+      description: '1 when the appliance''s own backup is enabled and the share holds no bundle at
+        all, so the appliance could rebuild a failed VM but has nothing with which to rebuild itself.
+        The appliance reports enabled and count separately and the house rule forbids a trigger that
+        combines two dependent items, so the conclusion is computed here, in one pass over one
+        snapshot. A trigger on count alone would also fire on an appliance whose own backup is
+        deliberately disabled.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.appliance_backup
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          var state = JSON.parse(value);
+          return (state.enabled == 1 && state.count == 0) ? 1 : 0;
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 354df8904f9e4e3a9a223a1bdfbea9de
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.appliance_backup.unprotected)=1
+        name: 'VMBackup: the appliance has never backed up its own catalogue'
+        priority: HIGH
+        description: The appliance's own backup is enabled and there is no bundle on the share. This
+          is the state the appliance itself reports as 'no appliance bundle exists yet'. It fires as
+          soon as an enabled backup has no bundle, so it covers a share that has never worked as well
+          as one that was never run; the overdue item covers the case where a due run was missed.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: ae9a0adc403347deb0fea05cb8caa6b1
+      name: 'VMBackup: sites reporting'
+      type: DEPENDENT
+      key: vmbackup.sites.reporting
+      value_type: UNSIGNED
+      description: Remote sites that have ever sent a report. Zero is normal for an appliance with no
+        sites; what matters is that the number does not fall.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_reporting
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: c0f556b5180741cb97aee402306e204f
+      name: 'VMBackup: sites gone quiet'
+      type: DEPENDENT
+      key: vmbackup.sites.stale
+      value_type: UNSIGNED
+      description: Remote sites whose last report is older than the appliance's staleness window (3
+        hours; agents report every 15 minutes). A site backs up its own hypervisor into its own repository and pushes only facts here,
+        so a site going quiet is the one failure a central appliance can actually detect - and nobody
+        at that end is watching this dashboard.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_stale
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 78eaf507c2fd4d6a85ce9ffcb75a41da
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.stale)>0
+        name: 'VMBackup: a remote site has gone quiet'
+        priority: HIGH
+        description: A site has not reported within the staleness window. Its own backups may still be
+          running - that is what the site is for - but nothing here can see them, so treat this as an
+          unknown rather than as a failure.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: e1a411ce03854a7e864b8e4bac654ea8
+      name: 'VMBackup: sites reporting an error'
+      type: DEPENDENT
+      key: vmbackup.sites.errors
+      value_type: UNSIGNED
+      description: Remote sites whose last report carried an error - a capture that failed, a
+        repository that would not take the image, a mount that went away.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_errors
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 913cf5cd21734c6ab048353a0981ad2a
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.errors)>0
+        name: 'VMBackup: a remote site reported an error'
+        priority: HIGH
+        description: The site said something failed. What it said is in its report, shown by the
+          appliance's doctor output under 'Remote sites'.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: cdb4f0439feb47a6bee41df81cb9f527
+      name: 'VMBackup: sites with an image that does not boot'
+      type: DEPENDENT
+      key: vmbackup.sites.bootcheck_failed
+      value_type: FLOAT
+      description: Remote VMs whose last boot check ran and did not pass - the appliance stored the
+        image, booted a copy of it with no network, and the guest never answered. This is the one
+        claim a digest cannot make, and it is the site's own verdict rather than something measured
+        here. -1 means the site's agent does not report boot checks at all, which is unknown rather
+        than fine; the trigger compares > 0, so -1 must not fire.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_bootcheck_failed
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: e761709287534804b7430d5a4f6ff2de
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.bootcheck_failed)>0
+        name: 'VMBackup: an image on a remote site does not boot'
+        priority: HIGH
+        description: A boot check on a remote site ran and the restored image did not boot. The bytes
+          are stored and will restore; they just do not start, so the site's last line of defence is
+          not what it claims to be. The verdict, its evidence and the run it tested are in the site's
+          report, shown by the appliance's doctor output under 'Remote sites'.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: c692980c717b4af8b4cfa5ca9ad15368
+      name: 'VMBackup: scheduled VMs at a site past their schedule'
+      type: DEPENDENT
+      key: vmbackup.sites.vms_overdue
+      value_type: FLOAT
+      description: Remote VMs whose capture schedule is being missed - scheduled, captured before, and
+        now further past their own schedule gap plus the shared six-hour grace than they should be.
+        The site's own verdict, measured against the schedule it holds; the appliance only knows what
+        the site tells it. -1 means that site's agent does not report schedules at all, which is
+        unknown rather than fine, and the trigger compares > 0 so -1 must not fire.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_vms_overdue
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: cdb4f0439feb47a6bee41df81cb9f528
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.vms_overdue)>0
+        name: 'VMBackup: a VM at a remote site is past its backup schedule'
+        priority: HIGH
+        description: A VM the site has scheduled has not been captured for longer than its schedule
+          allows. The site is responsible for its own captures, but the schedule and the promise are
+          visible here, which is what a central view is for. Which VM, and how late, is in the site's
+          report and in the appliance's doctor output under 'Remote sites'.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: e761709287534804b7430d5a4f6ff2df
+      name: 'VMBackup: scheduled VMs at a site never captured'
+      type: DEPENDENT
+      key: vmbackup.sites.vms_never
+      value_type: FLOAT
+      description: Remote VMs that a schedule promises to capture and that have no capture at all. A
+        site has no "schedule created at" to measure lateness from, so this is kept apart from
+        overdue rather than folded into it - the same distinction the appliance draws between
+        never_backed_up and overdue for its own VMs. -1 means the agent does not report schedules.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_vms_never
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: e761709287534804b7430d5a4f6ff2e0
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.vms_never)>0
+        name: 'VMBackup: a VM at a remote site has never been backed up'
+        priority: WARNING
+        description: A VM is scheduled at a site and has no image at all. Either the schedule is new
+          and the first slot has not arrived, or the pushes have never worked - the site's report
+          carries the schedule and the last attempt, and the appliance's doctor says which VM.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 0f78f5aa88dd4b9a8a8b1e6429abc66a
+      name: 'VMBackup: site VMs with no backup proved to boot'
+      type: DEPENDENT
+      key: vmbackup.sites.bootcheck_no_known_good
+      value_type: FLOAT
+      description: 'Remote VMs holding no run a boot check proved, counted only where images are boot-checked (Hyper-V, VMware, Proxmox agents). Their retention has no known-good run to keep and prunes by count. -1 means a boot-checking agent is older than this count.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_bootcheck_no_known_good
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: f2cc350475fa4d558c02e423eb616180
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.bootcheck_no_known_good)>0
+        name: 'VMBackup: a site VM has no backup proved to boot'
+        priority: AVERAGE
+        description: 'A boot-checking site holds a VM with no run a boot check passed, so its retention has no known-good run to keep. The site report names the VM (vms_detail, last_known_good). Boot-check a current run; the alarm clears when one passes.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: bd37285a5c5c49ec9d4391dd33061a72
+      name: 'VMBackup: site images last proved to boot over the renewal age'
+      type: DEPENDENT
+      key: vmbackup.sites.bootcheck_stale
+      value_type: FLOAT
+      description: Passed boot checks of unchanged images older than scheduler.bootcheck_renew_days
+        (default 30). Informational - the manager renews the oldest one per site a day (vmbackup.renewal),
+        so a few here is normal. -1 means a site does not report boot checks.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_bootcheck_stale
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 32fbbb968e8f4c52af3a94d4be308f20
+      name: 'VMBackup: site images whose boot proof renewal is late'
+      type: DEPENDENT
+      key: vmbackup.sites.bootcheck_stale_late
+      value_type: FLOAT
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_bootcheck_stale_late
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 819112fdb72e4302b012c24882460981
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.bootcheck_stale_late)>0
+        name: 'VMBackup: a site image has not been proved to boot for over the renewal age plus a week'
+        priority: WARNING
+        description: 'The daily renewal (one boot check per site per day, outside production hours) is not keeping up, or its boot checks fail to run. The Boot checks page shows each VM''s last check; run one by hand or look at the agent.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 67484c2eae1f46f9a18c7a8b07fb47ca
+      name: 'VMBackup: site VMs whose offsite copy is late'
+      type: DEPENDENT
+      key: vmbackup.sites.offsite_late
+      value_type: FLOAT
+      description: VMs at the sites in offsite.sites whose newest offsite copy is older than
+        offsite.alarm_hours (default 36) or missing. Frozen sites count 0. -1 means a watched site's
+        agent does not report offsite copies.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_offsite_late
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: cc41c85906014cc69b353db483624046
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.offsite_late)<>0
+        name: 'VMBackup: a site VM has no recent offsite copy'
+        priority: WARNING
+        description: 'The nightly offsite job (06:00, docs/OFFSITE.md) did not copy this VM''s newest chain within offsite.alarm_hours, or the agent stopped reporting its copies. The digest names the VMs; look at the site''s last offsite job and the agent''s B2 key, or send one by hand: vmbackup offsite --send SITE.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 4959a5b43997475eb2c31c0b484670bd
+      name: 'VMBackup: sites holding an unproved image'
+      type: DEPENDENT
+      key: vmbackup.sites.bootcheck_unproved
+      value_type: FLOAT
+      description: Remote VMs whose current image has never been boot-tested. Informational, with no
+        trigger, because capturing is a full every time on client Hyper-V and nothing can prove a
+        full boots except copying and booting it - so a freshly captured image is normally unproved
+        and an alarm here would never clear. -1 means the site's agent does not report boot checks.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_bootcheck_unproved
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 9efd1a6d206444a9b1c7f40667791401
+      name: 'VMBackup: sites holding an image that cannot be proved'
+      type: DEPENDENT
+      key: vmbackup.sites.bootcheck_unprovable
+      value_type: FLOAT
+      description: Remote VMs whose captured image no boot check can ever pass, because the capture
+        recorded a guest that was running with no guest agent answering. This is not an image waiting
+        to be checked (unproved) and not one that failed. The check refuses to run, because a restore
+        can only report the same thing. The action is to install or repair the guest agent and capture
+        again. -1 means the site's agent does not report boot checks.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_bootcheck_unprovable
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: df0bd894708b478aa120a2f57924b099
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.bootcheck_unprovable)>0
+        name: 'VMBackup: a site image cannot be proved to boot'
+        priority: WARNING
+        description: A site holds an image whose guest had no working agent when it was captured, so no
+          boot check can prove it. The site's report names the VM and carries the observation; install
+          or repair the guest agent and capture again - re-running the check will not help.
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 1d456d04bb954be4b98b706fcd5414c4
+      name: 'VMBackup: sites: stored runs failing their own sweep (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.scrub_bad
+      value_type: FLOAT
+      description: 'Stored runs that a site''s own daily sweep found no longer matching what was written, summed over the sites; -1 while any site has not reported a sweep. Informational here: the alarm is per site (discovery below), so it names the agent.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_scrub_bad
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 70b6138c80fe4d0fa6873e7b389c1f86
+      name: 'VMBackup: sites: sweeps failing or stopped (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.scrub_stalled
+      value_type: UNSIGNED
+      description: 'Sites whose sweep failed, or has not completed for two days. Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_scrub_stalled
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 2917d2931c1b41949163b22ff6995afc
+      name: 'VMBackup: sites: shares misbehaving (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.share_bad
+      value_type: UNSIGNED
+      description: 'Sites whose own share failed its bounded read, retransmitted NFS RPCs, or lost locks. Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_share_bad
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 2ef6af0d00c44198ba806d9632dd99fb
+      name: 'VMBackup: sites: Proxmox node problems (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.proxmox_bad
+      value_type: UNSIGNED
+      description: 'Proxmox sites whose own check of the node found a problem (provider storage, fleecing space, chain length). Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_proxmox_bad
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 1d5a5d15116c4986a8d9c2631aeaaec9
+      name: 'VMBackup: sites: agents with a logging problem (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.logging_bad
+      value_type: UNSIGNED
+      description: 'Agents whose audit trail is not recorded or not leaving the machine, or whose log forwarding is not what the manager set. Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_logging_bad
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: d9a36a4f6cb246b3b79e382622299150
+      name: 'VMBackup: sites: agent machines with a problem of their own (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.host_bad
+      value_type: UNSIGNED
+      description: 'Agent machines whose own filesystems, memory, failed systemd units or clock are wrong. Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_host_bad
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 741ccdaaeb0244c099b1823296d0b167
+      name: 'VMBackup: sites: site repositories nearly full (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.repository_bad
+      value_type: UNSIGNED
+      description: 'Sites whose repository is fuller than notify.site_repository_used_max_percent (90 by default) or has less than notify.site_repository_free_min_gib (20 by default) free. Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_repository_bad
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 59f54f96417a470a9d5d45d35c3da9f6
+      name: 'VMBackup: sites: agents shown no machines by their hypervisor (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.inventory_bad
+      value_type: UNSIGNED
+      description: 'Agents whose hypervisor shows them no machines at all, or whose listing failed, while the site holds backups. Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_inventory_bad
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 352c333bdedf41c6b1ea499cc019015f
+      name: 'VMBackup: sites: offsite buckets not deleting old copies (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.offsite_not_deleting
+      value_type: UNSIGNED
+      description: 'Watched sites whose offsite bucket still holds a copy older than its lifecycle rule allows (offsite.expire_days, plus 3 days). Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_offsite_not_deleting
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 8185d8a2aa6d44698d82ff6263da5072
+      name: 'VMBackup: sites: machines whose newest backup holds malware (total)'
+      type: DEPENDENT
+      key: vmbackup.sites.scan_infected
+      value_type: UNSIGNED
+      description: 'Machines whose newest backup scanned by their site''s operator desktop (ClamAV) was found infected. Informational here; the alarm is per site.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_scan_infected
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 155d9d846d6b4bb8ba73ce147e970da3
+      name: 'VMBackup: operator desktops configured'
+      type: DEPENDENT
+      key: vmbackup.desks.configured
+      value_type: UNSIGNED
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.desks_configured
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: bd59643c1bc74248917e8cf913aa76d0
+      name: 'VMBackup: operator desktops with no recent scan verdicts'
+      type: DEPENDENT
+      key: vmbackup.desks.stale
+      value_type: UNSIGNED
+      description: 'Operator desktops whose scan summary has not been fetched, or not renewed, for 26 hours: their nightly malware scan or the fetch stopped.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.desks_stale
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 7b3c5baa1ae646f39e6951d2f7226b8d
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.desks.stale)>0
+        name: 'An operator desktop has not reported malware-scan verdicts for a day'
+        priority: WARNING
+        description: 'Its nightly scan stopped, or the manager cannot fetch its summary (the sites timer does both). Until it reports, an infected backup there would raise no alarm.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 50eaddc71b114aa5b30d8acfc517b670
+      name: 'VMBackup: operator desktops whose malware signatures are not kept up to date'
+      type: DEPENDENT
+      key: vmbackup.desks.freshclam_problem
+      value_type: UNSIGNED
+      description: 'Operator desktops whose loaded ClamAV signatures are over 48 hours old, or whose own clamav-freshclam is not running or will not start at boot (a desk the manager supplies runs none). Each operator desktop renews this hourly; the manager fetches it with the sites timer.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.desks_freshclam_problem
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 4fdc070f1a294cf3b546a766cadf3d2b
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.desks.freshclam_problem)>0
+        name: 'An operator desktop''s malware signatures are not being updated'
+        priority: WARNING
+        description: 'freshclam is stopped or disabled, or the signatures are over two days old (item "operator desktops freshclam detail" says which operator desktop and why). Scans there go on with old signatures and miss newer malware. A desk the manager supplies: on the manager, systemctl status vmbackup-signatures and /var/lib/vmbackup/clamav-status.json. Otherwise, on the desk: systemctl enable --now clamav-freshclam; tail /var/log/clamav/freshclam.log.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 52f86683997946cbb856cbbca53b082c
+      name: 'VMBackup: operator desktops freshclam detail'
+      type: DEPENDENT
+      key: vmbackup.desks.freshclam_detail
+      value_type: TEXT
+      description: 'Per operator desktop, why its signatures are not kept up to date; empty when all are.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.desks_freshclam_detail
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 739d9066c92c4789800e3ca18f8903ca
+      name: 'VMBackup: appliance machines whose weekly malware scan needs attention'
+      type: DEPENDENT
+      key: vmbackup.system_scan_problem
+      value_type: UNSIGNED
+      description: 'The manager and the operator desktops whose weekly ClamAV scan of their own system (vmbackup-syscan) found malware, did not finish, has not run for over 8 days, or (the manager) has signatures over 48 hours old. An agent''s own scan is per site (agent system scan).'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.system_scan_problem
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 0875afa456b94eb592ac659160195abd
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.system_scan_problem)>0
+        name: 'An appliance machine''s weekly malware scan needs attention'
+        priority: WARNING
+        description: 'The item "appliance machines system scan detail" says which machine and why. On it: vmbackup-syscan state; systemctl status vmbackup-syscan (on Docker, the container''s log). Signatures come from the manager: systemctl status vmbackup-signatures there.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 386fe91c958940fb9b081d63a32f9c83
+      name: 'VMBackup: appliance machines with malware found on their own system'
+      type: DEPENDENT
+      key: vmbackup.system_scan_infected
+      value_type: UNSIGNED
+      description: 'The manager and the operator desktops whose last weekly scan of their own system found malware.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.system_scan_infected
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: d3b7c14506f742149e603aeefe52544c
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.system_scan_infected)>0
+        name: 'Malware found on an appliance machine''s own system'
+        priority: HIGH
+        description: 'The manager or an operator desktop holds files ClamAV identifies as malware. The detail item lists them. Treat the machine as compromised until shown otherwise: it holds keys to every site.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 11c18c63d23d48189edb3f22af9542b2
+      name: 'VMBackup: appliance machines system scan detail'
+      type: DEPENDENT
+      key: vmbackup.system_scan_detail
+      value_type: TEXT
+      description: 'Per machine, why its weekly scan needs attention; empty when none does.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.system_scan_detail
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 8879db655c7c40aab31cbfbcc5eb0cd4
+      name: 'VMBackup: operator desktops on an older release than the manager'
+      type: DEPENDENT
+      key: vmbackup.desks.outdated
+      value_type: UNSIGNED
+      description: 'Operator desktops whose code is not the manager''s own release, a day after the manager took it (or that do not report theirs). deploy/update-agents.sh on the manager updates them: a KVM desk, and a desk on a Docker host of its own (add-desk.sh --remote); a desk beside a Docker manager comes with upgrade.sh.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.desks_outdated
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 2ffb6fb2cae64ea9b05a5287b922cd8a
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.desks.outdated)>0
+        name: 'An operator desktop runs an older release than the manager'
+        priority: WARNING
+        description: 'The item "operator desktops release detail" says which and what they run. On the manager: deploy/update-agents.sh. A desk that keeps falling behind is not taking its updates: the output of update-agents.sh says why.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: f807eb7b6cff4b44a4af415e33a16f2c
+      name: 'VMBackup: operator desktops release detail'
+      type: DEPENDENT
+      key: vmbackup.desks.outdated_detail
+      value_type: TEXT
+      description: 'Per operator desktop, the release it runs when it is not the manager''s; empty when all are.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.desks_outdated_detail
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: baa357a47d68408ca69ed479d7f37666
+      name: 'VMBackup: operator desktops not mounting a configured repository'
+      type: DEPENDENT
+      key: vmbackup.desks.unmounted
+      value_type: UNSIGNED
+      description: 'Operator desktops whose scan summary says a repository their configuration gives them (desks.<desk>.mounts) is not really mounted: that site''s backups are not being scanned. A desk too old to report its mounts is not counted.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.desks_unmounted
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 19c1bd32ba804df8a7bc5824cff0a118
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.desks.unmounted)>0
+        name: 'An operator desktop does not mount a repository it is configured to scan'
+        priority: WARNING
+        description: 'The item "operator desktops mount detail" says which desk and whose repository. That site''s backups are not scanned for malware. A desk VM: the share is in its mount options (enable-desk-updates.sh --add-repo SITE=NAS:/export, then update-agents.sh), or it was mounted by hand and lost at a reboot. Check the share on the NAS and on the desk: findmnt /mnt/repo/<folder>.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: a6fc78ebf824466f82fe5aae9396aa76
+      name: 'VMBackup: operator desktops mount detail'
+      type: DEPENDENT
+      key: vmbackup.desks.unmounted_detail
+      value_type: TEXT
+      description: 'Per operator desktop, the configured repositories it does not mount; empty when every desk mounts all of its own.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.desks_unmounted_detail
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+    - uuid: 57140cd0018347bea30f1cb730d98613
+      name: 'VMBackup: agents configured and never reported'
+      type: DEPENDENT
+      key: vmbackup.sites.never_reported
+      value_type: UNSIGNED
+      description: 'Agents named in this manager''s configuration that have never sent a report: expected, and silent.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_never_reported
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: af9a963b7db7422297595147f873e92d
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.never_reported)>0
+        name: 'VMBackup: an agent is configured and has never reported'
+        priority: WARNING
+        description: 'A site is in this manager''s configuration and has never reported. Either it is not installed yet, or its report key or network path is wrong; nothing at that site is being watched from here.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 6e6b0c1554f04792981cc430a1c58088
+      name: 'VMBackup: unknown agents reporting'
+      type: DEPENDENT
+      key: vmbackup.sites.pending
+      value_type: UNSIGNED
+      description: 'Agents reporting to this manager that its configuration does not name. They are heard and given no work; the number must be zero or explained.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.sites_pending
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: ae6b59c2028f47df850b0c424a51e6b4
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.sites.pending)>0
+        name: 'VMBackup: an unknown agent is reporting'
+        priority: WARNING
+        description: 'Something that calls itself an agent reports to this manager and is not configured here. It is given no work. Admit it in the configuration if it is yours; find it if it is not.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 1690b72881b84055b3a08d442ac9f46f
+      name: 'VMBackup: VMs with no restorable backup'
+      type: DEPENDENT
+      key: vmbackup.vms.unrestorable
+      value_type: UNSIGNED
+      description: 'Scheduled VMs for which no restorable backup is held at all - every stored image removed, or the chain broken.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.vms_unrestorable
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 2aeb0ec562314e9fa0378ebf59992baf
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vms.unrestorable)>0
+        name: 'VMBackup: a scheduled VM has no restorable backup'
+        priority: HIGH
+        description: 'A VM with a schedule has nothing that can be restored. The Repository page names it and says why.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 5c9d6bc712494869abb96ee5236c9d25
+      name: 'VMBackup: old snapshots on VMs'
+      type: DEPENDENT
+      key: vmbackup.snapshots.old
+      value_type: UNSIGNED
+      description: 'Snapshots older than the appliance''s limit on any VM in the inventory: they grow without bound and slow the VM, and the daily digest lists them.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.old_snapshots
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 00faf94e7b0b425bb3a84b861a4f851f
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.snapshots.old)>0
+        name: 'VMBackup: a VM carries an old snapshot'
+        priority: WARNING
+        description: 'At least one VM has a snapshot older than the limit. The daily digest and doctor name it; remove or consolidate it in vCenter.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: 3305f3b058c54dee86da346ede520330
+      name: 'VMBackup: backup datasets without a recent NAS snapshot'
+      type: DEPENDENT
+      key: vmbackup.nas.snapshot_problems
+      value_type: UNSIGNED
+      description: 'Backup datasets whose NAS snapshot task is missing, disabled or failing, or whose newest
+        snapshot is older than nas_snapshots.max_age_hours. A NAS snapshot is what keeps a backup share recoverable
+        when its agent - or a mistake - deletes or encrypts what is on it.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.nas_snapshot_problems
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: d588aaa1ee7d479e83468351fca06ea6
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.nas.snapshot_problems)>0
+        name: 'VMBackup: a backup dataset has no recent NAS snapshot'
+        priority: HIGH
+        description: 'Deleted or encrypted backups on that share could not be recovered from a snapshot. The
+          Storage page and the daily digest name the dataset and the reason; fix its periodic snapshot task on the NAS.'
+        tags:
+        - tag: scope
+          value: backup
+    - uuid: c411678ad8c547ada85546e8e5c0e265
+      name: 'VMBackup: backup datasets whose NAS snapshots could not be checked'
+      type: DEPENDENT
+      key: vmbackup.nas.snapshot_unchecked
+      value_type: UNSIGNED
+      description: 'Datasets whose NAS could not be asked about its snapshots in the last three hours (unreachable,
+        a refused key, a changed certificate): "not checked", never "fine".'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.nas_snapshot_unchecked
+      master_item:
+        key: vmbackup.monitor
+      tags:
+      - tag: component
+        value: vmbackup
+      triggers:
+      - uuid: 0f331ced242e470f8897f5944d60d9f5
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.nas.snapshot_unchecked)>0
+        name: 'VMBackup: NAS snapshots could not be checked'
+        priority: WARNING
+        description: 'The manager could not ask a NAS about the snapshots of its backup datasets. The Storage page
+          says which NAS and why.'
+        tags:
+        - tag: scope
+          value: backup
+    discovery_rules:
+    - uuid: 7309562be9564cb7a03e0f5907a71d2c
+      name: 'VMBackup: virtual machines'
+      type: DEPENDENT
+      key: vmbackup.vms.discovery
+      description: One item set per VM known to the appliance.
+      item_prototypes:
+      - uuid: b2071ac3a4774a55b627c2f9389cde4f
+        name: 'VMBackup: {#VM}: overdue'
+        type: DEPENDENT
+        key: vmbackup.vm.overdue[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 when this VM has a schedule and no successful backup within its schedule gap plus
+          the appliance's grace period.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].overdue.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: e107a677ce6e44bc9d5ecf4ffcb81a65
+        name: 'VMBackup: {#VM}: scheduled'
+        type: DEPENDENT
+        key: vmbackup.vm.scheduled[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: Whether this VM has an enabled backup schedule. Without one, silence is expected
+          rather than a fault.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].scheduled.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: 4de3ca9e79ef4644aa67c3fc08bbf94e
+        name: 'VMBackup: {#VM}: never backed up'
+        type: DEPENDENT
+        key: vmbackup.vm.never_backed_up[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 when no successful backup of this VM has ever been taken. A statement of
+          fact rather than an alarm on its own, because a VM that was given a schedule a minute ago
+          is also never backed up. Pair it with awaiting_first_run, which says whether the schedule
+          has had a chance to run yet.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].never_backed_up.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: 5c1f7a4e0b3d4f6e9a2c8d5b7e1f0a93
+        name: 'VMBackup: {#VM}: unprotected'
+        type: DEPENDENT
+        key: vmbackup.vm.unprotected[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 when this VM has an enabled schedule, has never been backed up successfully,
+          and the schedule has had its first chance to run — so nothing protects it. The appliance
+          reaches that conclusion itself and reports one value, because a trigger that ANDed
+          `scheduled` and `never_backed_up` and `awaiting_first_run` could be evaluated while one of
+          them still held the previous poll's value, and fired on the mixture.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].unprotected.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: 2d8b6c4a9e1f4a7b8c3d5e6f0a1b2c34
+        name: 'VMBackup: {#VM}: definition missing from the newest backup'
+        type: DEPENDENT
+        key: vmbackup.vm.definition_missing[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 when the newest backup of this VM did not capture its .vmx/.nvram, so only a
+          similar machine could be rebuilt rather than this one. Reported as one value for the same
+          reason as `unprotected`.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].definition_missing.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: ec7ffb91f7554966b301ddf8b2c2ef9c
+        name: 'VMBackup: {#VM}: leftover backup snapshot'
+        type: DEPENDENT
+        key: vmbackup.vm.orphan_snapshot[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 while this VM carries a temporary snapshot this appliance left behind. Its next
+          backup will refuse to start until it is removed. The appliance records this the moment it
+          fails to remove one, so the alarm exists before the next run trips over it.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].orphan_snapshot.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: 86ff06a9da674b08adf7571b8474aa01
+        name: 'VMBackup: {#VM}: awaiting first run'
+        type: DEPENDENT
+        key: vmbackup.vm.awaiting_first_run[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 while this VM has a schedule, has never been backed up, and the schedule's
+          first run is not due yet. A 02:00 daily schedule created at 10:00 is expected to run
+          tomorrow, not immediately, so nothing is wrong until then. The expected instant is
+          first_expected_run_utc on the appliance's /monitor payload.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].awaiting_first_run.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: d999c6a729a44afbad5325e508a9d691
+        name: 'VMBackup: {#VM}: last run failed'
+        type: DEPENDENT
+        key: vmbackup.vm.last_failed[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 when the most recent run of this VM failed.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].last_failed.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: 29367c85bbc8435fb1ca49129830ec5a
+        name: 'VMBackup: {#VM}: last backup skipped something'
+        type: DEPENDENT
+        key: vmbackup.vm.skipped_something[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 when the newest successful capture of this VM left part of the machine out
+          (a disk, a mount, a database dump, a volume), as named by its agent in the result's
+          `skipped` list; last_skipped on /monitor says what. Warnings that only note something
+          (a live copy whose files changed) are last_notes and do not set this.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].skipped_something.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: 6cd2b3c2dedc428088feb70da9876a2f
+        name: 'VMBackup: {#VM}: VM definition captured'
+        type: DEPENDENT
+        key: vmbackup.vm.definition_ok[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 1 when this VM's .vmx/.nvram were captured, so the machine itself can be rebuilt
+          rather than only its disks.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].definition_ok.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: f2fa066296264b54b8762bf7412120d4
+        name: 'VMBackup: {#VM}: last successful backup age'
+        type: DEPENDENT
+        key: vmbackup.vm.last_success_age[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        units: s
+        description: Empty for a VM that has never been backed up successfully; the never_backed_up item
+          covers that case. The age is JSON null then, which the JSONPATH step returns as the text
+          "null" rather than as an error, so a second step discards it - storing it would make the
+          item unsupported.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].last_success_age_seconds.first()
+          error_handler: DISCARD_VALUE
+        - type: NOT_MATCHES_REGEX
+          parameters:
+          - ^null$
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      - uuid: 55b4fa5dbfdd440b8ae310e2910e0c62
+        name: 'VMBackup: {#VM}: images failing verification'
+        type: DEPENDENT
+        key: vmbackup.vm.scrub_problems[{#VM}]
+        history: 7d
+        value_type: UNSIGNED
+        description: How many of this VM's stored images failed the last completed integrity scrub.
+          Zero until a scrub has completed, and zero again once one passes.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.name=='{#VM}')].scrub_problem_images.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+      trigger_prototypes:
+      - uuid: 1f986a6dc0334c238e4c29d9959cebd9
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vm.scrub_problems[{#VM}])>0
+        name: '{#VM}: a stored image failed integrity verification'
+        priority: DISASTER
+        description: This VM has at least one stored image that does not match its recorded digest,
+          or that has gone missing with no recorded removal. Restoring from that image may not
+          work. Check the other images in the chain before choosing a recovery point.
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: f982972fb3e54be9887979933dcfe0f6
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vm.overdue[{#VM}])=1
+        name: '{#VM}: no successful backup within its schedule'
+        priority: HIGH
+        description: This VM has a schedule and has not been backed up successfully within its own schedule
+          gap plus the appliance's grace period. A run may still be in progress; check the job log before
+          assuming the worst.
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: e12ca954cd0f4a4ca492c53b7521bd16
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vm.orphan_snapshot[{#VM}])=1
+        name: '{#VM}: a leftover backup snapshot will block the next backup'
+        priority: WARNING
+        description: A temporary snapshot this appliance took is still on this VM, so its next backup
+          will refuse to start rather than stack a second snapshot. Remove it with 'vmbackup snapshot
+          --remove {#VM}'; the snapshot's delta is consolidated into its parent, which cannot be undone.
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 39b826f51c624dc18ab05c3a94dd1157
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vm.unprotected[{#VM}])=1
+        name: '{#VM}: scheduled but never backed up'
+        priority: HIGH
+        description: 'This VM has an enabled schedule, no successful backup has ever been taken, and
+          the schedule has had its first chance to run — so nothing is protected. The scheduled test
+          stops this firing for a VM nobody expects a backup from, and the schedule having had its
+          first chance stops it firing for one that was only just created: a 02:00 daily schedule
+          saved at 10:00 is not late until the next morning. All of that is decided by the appliance,
+          which reports it as the single `unprotected` item: combining the three inputs here fired a
+          one-minute alarm whenever a schedule was created, because the Zabbix items are collected
+          one at a time and the trigger could see a mixture of polls.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 86b73fbfc1c441d9998bd355cab358ec
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vm.last_failed[{#VM}])=1
+        name: '{#VM}: last backup failed'
+        priority: AVERAGE
+        description: The most recent run of this VM failed. The previous good backup is still restorable.
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: e66d1ccad99f477aa011f0a1db980158
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vm.skipped_something[{#VM}])=1
+        name: '{#VM}: backup succeeded but skipped something'
+        priority: AVERAGE
+        description: The newest backup of this VM succeeded but its agent says part of the machine
+          is not in it (a disk, a mount, a database dump or a volume). Restoring it would bring
+          back the machine without that part. The appliance's dashboard and the daily digest name
+          what was left out.
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 0b2eb4fa3d884fcfb5eb815ce1a97dde
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.vm.definition_missing[{#VM}])=1
+        name: '{#VM}: VM definition missing from the backup'
+        priority: WARNING
+        description: The disks are backed up but the .vmx/.nvram were not, so only a similar VM can be
+          rebuilt, not this one.
+        tags:
+        - tag: scope
+          value: backup
+      master_item:
+        key: vmbackup.monitor
+      lld_macro_paths:
+      - lld_macro: '{#VM}'
+        path: $.name
+      - lld_macro: '{#GAP}'
+        path: $.max_gap_seconds
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.vms
+    - uuid: 0212b4760d204c88beadfcd66b6d3e99
+      name: 'VMBackup: remote sites'
+      type: DEPENDENT
+      key: vmbackup.sites.discovery
+      description: 'One item set per agent this manager knows of (configured, reporting, or both), so an alarm about a site''s sweep or share names the site. The estate-wide totals above stay informational for those, and the older estate-wide site alarms (gone quiet, errors, overdue) are unchanged.'
+      item_prototypes:
+      - uuid: ef75c33f703e45b2adf3128e75922c82
+        name: 'VMBackup: site {#SITE}: report age'
+        type: DEPENDENT
+        key: vmbackup.site.report_age[{#SITE}]
+        history: 7d
+        value_type: FLOAT
+        description: 'Seconds since this manager last received the site''s report; -1 if it never has.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].last_report_age_seconds.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 87b824fe327649608d629c1203c87dc1
+        name: 'VMBackup: site {#SITE}: gone quiet'
+        type: DEPENDENT
+        key: vmbackup.site.stale[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the site has not reported within the staleness window (3 hours; agents report every 15 minutes).'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].stale.first()
+        - type: BOOL_TO_DECIMAL
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 4d4436ad3bbf42e28688ad3b5bb0e8b0
+        name: 'VMBackup: site {#SITE}: stored runs failing the sweep'
+        type: DEPENDENT
+        key: vmbackup.site.scrub_bad[{#SITE}]
+        history: 7d
+        value_type: FLOAT
+        description: 'Stored runs the site''s own sweep found no longer matching; -1 when the site has not reported a sweep.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].scrub_bad.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 335eae7100a041109d8e800eae659883
+        name: 'VMBackup: site {#SITE}: sweep failing or stopped'
+        type: DEPENDENT
+        key: vmbackup.site.scrub_stalled[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the site''s sweep failed or has not completed for two days.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].scrub_stalled.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: b3340c3878d54d3b8bcd554c286012fa
+        name: 'VMBackup: site {#SITE}: share misbehaving'
+        type: DEPENDENT
+        key: vmbackup.site.share_bad[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the site''s own share failed its bounded read, retransmitted NFS RPCs, or lost locks.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].share_bad.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: abbcb904aee944ca8d0d1e0415b39f23
+        name: 'VMBackup: site {#SITE}: sweep problem'
+        type: DEPENDENT
+        key: vmbackup.site.scrub_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The manager''s sentence about the site''s sweep; empty when there is nothing to say.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].scrub_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: c3ebf8bd52ae43af832dbffb8e6c9da4
+        name: 'VMBackup: site {#SITE}: share problem'
+        type: DEPENDENT
+        key: vmbackup.site.share_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The manager''s sentence about the site''s share; empty when there is nothing to say.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].share_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: aad75301fac84a889f608e82baa43d62
+        name: 'VMBackup: site {#SITE}: Proxmox node problem'
+        type: DEPENDENT
+        key: vmbackup.site.proxmox_bad[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when a Proxmox site''s check of its node found a problem: the provider storage missing, of the wrong type or inactive (its plugin no longer loaded), a fleecing storage nearly full, or a chain far past its periodic full. Always 0 at other sites.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].proxmox_bad.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 0e48523c1a9a44dfa45b214a669516ae
+        name: 'VMBackup: site {#SITE}: Proxmox problem'
+        type: DEPENDENT
+        key: vmbackup.site.proxmox_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The Proxmox site''s sentence about its node; empty when there is nothing to say.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].proxmox_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 8a2e29fbda2c49abb8f40a702d8f86e1
+        name: 'VMBackup: site {#SITE}: logging problem'
+        type: DEPENDENT
+        key: vmbackup.site.logging_bad[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the agent''s commands as root are not audited, its logs are not leaving the machine (no working forwarding and no journal copy on the manager younger than 3 h), or its forwarding is not what the manager set (Settings, Log forwarding).'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].logging_bad.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: e44475fffb854a4e9a8ee6949b268be2
+        name: 'VMBackup: site {#SITE}: logging problem text'
+        type: DEPENDENT
+        key: vmbackup.site.logging_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The sentence about the agent''s audit trail and log forwarding; empty when there is nothing to say.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].logging_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: cf822639490a466d8cbf3ea10ff5d72a
+        name: 'VMBackup: site {#SITE}: agent machine problem'
+        type: DEPENDENT
+        key: vmbackup.site.host_bad[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the agent machine itself is in trouble: a filesystem under 10% free, under 5% of memory available, a systemd unit in the failed state, or its clock not synchronised (vmbackup.hosthealth).'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].host_bad.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 3db35419e6d04b78932b20f1fab1fc34
+        name: 'VMBackup: site {#SITE}: repository nearly full'
+        type: DEPENDENT
+        key: vmbackup.site.repository_bad[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the site''s repository is fuller than notify.site_repository_used_max_percent (90 by default) or has less than notify.site_repository_free_min_gib (20 by default) free, from the free and total space its agent reports (health.repository_problem).'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].repository_bad.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 22e99f66d6424f87b40de3833ec43bbd
+        name: 'VMBackup: site {#SITE}: repository nearly full text'
+        type: DEPENDENT
+        key: vmbackup.site.repository_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The sentence about the site''s repository space; empty when nothing is wrong.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].repository_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: d3d72b2ea2d144fcb69baa12552dcc70
+        name: 'VMBackup: site {#SITE}: agent machine problem text'
+        type: DEPENDENT
+        key: vmbackup.site.host_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The sentence about the agent machine; empty when nothing is wrong.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].host_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 72072408291142eaa5aae104d06fa310
+        name: 'VMBackup: site {#SITE}: agent sees no machines'
+        type: DEPENDENT
+        key: vmbackup.site.inventory_bad[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the agent''s hypervisor shows it no machines at all, or its listing failed, while the site holds backups: on vSphere, the agent''s account has likely lost its role on the datacenter (2026-11-04, after an inventory rebuilt by hand).'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].inventory_bad.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 646d8efc021a4d1c987e35adf53f5b19
+        name: 'VMBackup: site {#SITE}: agent sees no machines text'
+        type: DEPENDENT
+        key: vmbackup.site.inventory_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The sentence about what the agent''s hypervisor shows it; empty when nothing is wrong.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].inventory_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 47c10720545a42088f8ad354b55d31e3
+        name: 'VMBackup: site {#SITE}: agent system scan'
+        type: DEPENDENT
+        key: vmbackup.site.syscan_bad[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the agent''s weekly ClamAV scan of its own system found malware, did not finish, has not run for over 8 days, or its signatures (sent by the manager) are over 48 hours old (vmbackup.syscan).'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].syscan_bad.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 7e479c898e1c4061984b38b75811245d
+        name: 'VMBackup: site {#SITE}: agent system scan text'
+        type: DEPENDENT
+        key: vmbackup.site.syscan_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The sentence about the agent''s own scan; empty when nothing is wrong.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].syscan_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 820d7a9433c94993ad48f544825a7070
+        name: 'VMBackup: site {#SITE}: agent machine: fullest filesystem free'
+        type: DEPENDENT
+        key: vmbackup.site.host_fs_free_percent[{#SITE}]
+        history: 7d
+        value_type: FLOAT
+        units: '%'
+        description: 'Free share of the agent machine''s fullest filesystem (/, /var, /boot, /tmp); -1 when the agent does not report it.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].host_fs_free_percent.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: d2d0cae5f8b84c8d99c0ed5f2f9d2195
+        name: 'VMBackup: site {#SITE}: agent machine: memory available'
+        type: DEPENDENT
+        key: vmbackup.site.host_mem_available_percent[{#SITE}]
+        history: 7d
+        value_type: FLOAT
+        units: '%'
+        description: 'MemAvailable as a share of the agent machine''s memory; -1 when the agent does not report it.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].host_mem_available_percent.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: c21f51d3d2a94fefb915755fbf88e7d7
+        name: 'VMBackup: site {#SITE}: offsite bucket not deleting'
+        type: DEPENDENT
+        key: vmbackup.site.offsite_not_deleting[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: '1 when the site''s offsite bucket still holds a copy older than its lifecycle rule allows: the rule is not deleting, and storage (the bill) only grows. Counted by the agent after each offsite job, every version included.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].offsite_not_deleting.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 1efa800e17874240901c72d48b05b478
+        name: 'VMBackup: site {#SITE}: offsite bucket stored'
+        type: DEPENDENT
+        key: vmbackup.site.offsite_bucket_gib[{#SITE}]
+        history: 7d
+        value_type: FLOAT
+        units: 'GiB'
+        description: 'What the offsite bucket holds for this site, every version (hidden ones are billed until deleted); -1 when not counted.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].offsite_bucket_gib.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 8a6c7e84e7f64055a8dcbd27e2ffd28e
+        name: 'VMBackup: site {#SITE}: offsite bucket oldest copy'
+        type: DEPENDENT
+        key: vmbackup.site.offsite_oldest_days[{#SITE}]
+        history: 7d
+        value_type: FLOAT
+        units: 'd'
+        description: 'Age of the oldest copy in the offsite bucket for this site; it should never pass the lifecycle rule (36 days). -1 when not counted.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].offsite_oldest_days.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: b9166f0f77334d77a8bca3b96a3f1478
+        name: 'VMBackup: site {#SITE}: offsite bucket problem text'
+        type: DEPENDENT
+        key: vmbackup.site.offsite_bucket_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'The sentence about the offsite bucket; empty when nothing is wrong.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].offsite_bucket_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 480a653c161e4212a64727da7be342e1
+        name: 'VMBackup: site {#SITE}: machines whose newest backup holds malware'
+        type: DEPENDENT
+        key: vmbackup.site.scan_infected[{#SITE}]
+        history: 7d
+        value_type: UNSIGNED
+        description: 'Machines of this site whose newest backup scanned by the operator desktop (ClamAV) was found infected.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].scan_infected.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      - uuid: 8d99fdae8b1b4f12a36f21252dcbec8e
+        name: 'VMBackup: site {#SITE}: malware found'
+        type: DEPENDENT
+        key: vmbackup.site.scan_problem[{#SITE}]
+        history: 7d
+        value_type: TEXT
+        description: 'Which machines'' newest backups are infected; empty when none.'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.sites.sites[?(@.name=='{#SITE}')].scan_problem.first()
+        master_item:
+          key: vmbackup.monitor
+        tags:
+        - tag: component
+          value: vmbackup
+        - tag: site
+          value: '{#SITE}'
+      trigger_prototypes:
+      - uuid: 23946ab30dcb4cbbb07778c0a570e4db
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.scrub_bad[{#SITE}])>0
+        name: 'site {#SITE}: stored backups no longer match what was written'
+        priority: DISASTER
+        description: 'The site''s own daily sweep re-read its stored runs and at least one no longer matches the digest recorded when it was written: that backup is not restorable as it stands. The site''s sweep problem item and the Agents page name the first run. As with the appliance''s own integrity alarm, this is worse than an overdue backup.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 9549cddc019b453b9a85d3f5b0bc1851
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.scrub_stalled[{#SITE}])=1
+        name: 'site {#SITE}: integrity sweep failing or stopped'
+        priority: AVERAGE
+        description: 'The site''s sweep failed, or none has completed for two days, so nobody is re-reading its stored backups. The sweep problem item says which.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: efb9f9a80dd04d55a3d92117d5dee152
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.share_bad[{#SITE}])=1
+        name: 'site {#SITE}: its backup share is misbehaving'
+        priority: AVERAGE
+        description: 'The site''s own share failed its bounded read, retransmitted NFS RPCs, or the kernel lost locks. Backups may still succeed; this is the early sign of a share that will not. The share problem item says which.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 858c2a60a4fd4265872d3ff58db32296
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.proxmox_bad[{#SITE}])=1
+        name: 'site {#SITE}: Proxmox node problem threatens its backups'
+        priority: AVERAGE
+        description: 'The Proxmox site''s check of its node found something that will fail backups or restores before any has failed: the provider storage is missing or inactive (after a Proxmox upgrade, check its plugin still loads), the storage fleecing uses is nearly full, or a chain is far past its periodic full. The Proxmox problem item says which.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 6997658de4094ef09987771ea8b2ed52
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.logging_bad[{#SITE}])=1
+        name: 'site {#SITE}: its audit trail is not recorded or not leaving the machine'
+        priority: AVERAGE
+        description: 'Whoever has root on an agent can erase what is still on it, so its record of root''s commands counts only once it is off the machine: by forwarding to the site''s syslog server, or by the manager''s hourly copy of its journal. The logging problem item says what is wrong; Settings, Log forwarding shows each agent.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 96362cfc57284e1f82cbcb370ad5f031
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.host_bad[{#SITE}])=1
+        name: 'site {#SITE}: its agent machine has a problem of its own'
+        priority: AVERAGE
+        description: 'The agent machine that runs this site''s backups is in trouble before any backup has failed: a filesystem nearly full (a full root stops its journal, its jobs and its report), memory nearly exhausted, a systemd unit failed (its capture, scrub and report timers are units), or its clock not synchronised. The agent machine problem item says which.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: fcc0154a196644c79dac7a7991816507
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.repository_bad[{#SITE}])=1
+        name: 'site {#SITE}: its repository is running out of space'
+        priority: HIGH
+        description: 'The filesystem the site''s backups are written to is fuller than notify.site_repository_used_max_percent or has less than notify.site_repository_free_min_gib free (90% and 20 GiB by default): the next captures may fail for want of space. Free space on the share, enlarge it, or keep fewer chains (Retention page). The repository nearly full text item gives the figures.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 51d5e3d4ac3a4e68aecd17870c455df8
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.inventory_bad[{#SITE}])=1
+        name: 'site {#SITE}: its agent sees no machines on its hypervisor'
+        priority: HIGH
+        description: 'The agent''s hypervisor shows it no machines at all (or its listing failed) while the site holds backups, so every capture will fail as "not found" although the names are right. On vSphere: give the agent''s account its role on the datacenter again, with propagate (deploy/vmware/README.md); vCenter drops it with the objects when hosts or VMs are removed and added back. The agent sees no machines text item says more.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 4b8f32051c794be09762825c19322652
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.syscan_bad[{#SITE}])=1
+        name: 'site {#SITE}: its agent''s weekly malware scan needs attention'
+        priority: AVERAGE
+        description: 'The agent''s own system: malware found, a scan that did not finish or has not run for over 8 days, or signatures over 48 hours old (the manager sends them over the job key: systemctl status vmbackup-signatures on the manager). The agent system scan text item says which.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: ae0ab998842947eabfe6aca61c2bb506
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.offsite_not_deleting[{#SITE}])=1
+        name: 'site {#SITE}: its offsite bucket is not deleting old copies'
+        priority: AVERAGE
+        description: 'A copy in the offsite bucket is older than the bucket''s lifecycle rule allows (36 days after upload by default, plus 3 days). The agent''s key cannot delete, on purpose, so only that rule removes copies; without it storage, and the bill, only grow. Check Buckets, Lifecycle Settings in the provider''s console. The offsite bucket problem item says how old and how much.'
+        tags:
+        - tag: scope
+          value: backup
+      - uuid: 6c79a6170a79432b9e946fed0a141378
+        expression: last(/Bootfact Backup by Zabbix agent/vmbackup.site.scan_infected[{#SITE}])>0
+        name: 'site {#SITE}: a machine''s newest backup holds malware'
+        priority: HIGH
+        description: 'The operator desktop''s ClamAV scan found malware in the newest backup of a machine at this site; the machine itself is probably infected. Do not restore from that backup: choose the newest clean one from before. The malware-found item names the machines.'
+        tags:
+        - tag: scope
+          value: backup
+      master_item:
+        key: vmbackup.monitor
+      lld_macro_paths:
+      - lld_macro: '{#SITE}'
+        path: $.name
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.sites.sites
+    macros:
+    - macro: '{$VMBACKUP.REPO.FREE.MIN}'
+      value: 20G
+      description: Warn when the repository filesystem has less than this free.
+    - macro: '{$VMBACKUP.REPO.USED.MAX.PCT}'
+      value: '90'
+      description: Warn when the repository filesystem is this full.
+    - macro: '{$VMBACKUP.REPO.FULL.WITHIN.DAYS}'
+      value: '30'
+      description: Warn when the repository is projected to fill within this many days at the
+        current rate. The trigger ignores the -1 that means "no projection", so this only has
+        to be a horizon somebody would act on.
+    - macro: '{$VMBACKUP.QUEUE.MAX}'
+      value: '5'
+      description: Warn when more than this many backup jobs are waiting.
+    - macro: '{$VMBACKUP.NOTIFY.PENDING.MAX}'
+      value: '10'
+      description: Warn when more than this many notifications are waiting to be delivered.
+    - macro: '{$VMBACKUP.APPLIANCE.AGE.MAX}'
+      value: 2d
+      description: Warn when the newest bundle of the appliance's own catalogue is older than this.
+        The appliance backs itself up daily by default, so two days means at least one run was missed.
+    - macro: '{$VMBACKUP.SCRUB.SECONDS.MAX}'
+      value: '3600'
+      description: Warn when the last integrity sweep took longer than this, in seconds. The sweep
+        takes about 15 minutes here with data maps in place and took 2h42m without them, so an hour
+        is headroom for growth and still early enough to act before a sweep no longer fits in a
+        night.

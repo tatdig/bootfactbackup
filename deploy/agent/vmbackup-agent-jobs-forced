@@ -1,0 +1,47 @@
+#!/bin/sh
+#
+# The only thing the manager's dispatch key may run on an agent.
+#
+# `authorized_keys` pins this key to `command="…/vmbackup-agent-jobs-forced"`, so
+# this script decides what the key can do. Three verbs, no shell:
+#
+#   vmbackup-agent-receive-job      read one job document from stdin and queue it
+#   vmbackup-agent-report-results   print settled results, one JSON per line
+#   vmbackup-agent-signatures NAME  one ClamAV database (main, daily or bytecode) on
+#                                   stdin, for the weekly system scan; installed only
+#                                   if ClamAV's signature on it verifies (vmbackup-syscan);
+#                                   or its detached signature, NAME-VERSION.cvd.sign
+#                                   (ClamAV 1.5 loads a database only beside it)
+#
+# Anything else is refused, and `SSH_ORIGINAL_COMMAND` is never passed to a shell
+# — it is compared, not evaluated. That is the difference between a credential
+# that can ask for two things and a credential that can ask for anything.
+set -eu
+
+# The agent's own interpreter, not the system one: the agent's runtime lives in
+# that venv (as every unit's ExecStart says), and a forced command that fell back
+# to the system python would read the wrong site configuration the moment a
+# dependency was missing. Measured on the first live dispatch.
+PYTHON=/opt/vmbackup/venv/bin/python
+
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  vmbackup-agent-receive-job)
+    exec "$PYTHON" /usr/local/bin/vmbackup-site-jobs.py receive
+    ;;
+  vmbackup-agent-report-results)
+    exec "$PYTHON" /usr/local/bin/vmbackup-site-jobs.py results
+    ;;
+  "vmbackup-agent-signatures main"|"vmbackup-agent-signatures daily"|"vmbackup-agent-signatures bytecode"|\
+  "vmbackup-agent-signatures main-"*".cvd.sign"|"vmbackup-agent-signatures daily-"*".cvd.sign"|\
+  "vmbackup-agent-signatures bytecode-"*".cvd.sign")
+    # A signature file's name is checked exactly by vmbackup-syscan (NAME-DIGITS.cvd.sign);
+    # it is an argument, never evaluated.
+    [ -x /usr/local/sbin/vmbackup-syscan ] || {
+      printf '%s\n' '{"installed":false,"detail":"no system scan on this agent"}'; exit 1; }
+    exec /usr/local/sbin/vmbackup-syscan receive "${SSH_ORIGINAL_COMMAND#vmbackup-agent-signatures }"
+    ;;
+  *)
+    printf '%s\n' '{"accepted":false,"reason":"this key may only receive a job, report results or take signatures"}'
+    exit 1
+    ;;
+esac

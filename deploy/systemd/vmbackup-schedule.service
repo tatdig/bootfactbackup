@@ -1,0 +1,49 @@
+[Unit]
+Description=Push site VMs whose capture schedule is due
+Documentation=file:/opt/vmbackup/README.md
+After=network-online.target remote-fs.target
+Wants=network-online.target
+# The repository's mount, from site.yaml: never a path written here.
+Requires=vmbackup-repository-mount.service
+After=vmbackup-repository-mount.service
+
+[Service]
+Type=oneshot
+
+# Driving the host over WinRM, reading /root/.hvcreds and writing the attempt
+# ledger under /var/lib need root — the same account and the same channel the
+# boot check already uses.
+User=root
+Group=root
+
+Environment=PYTHONUNBUFFERED=1
+
+# A short tick, because the tick is cheap: it reads a small YAML file, the
+# repository's newest manifests and the ledger; it may read one status file per
+# push it has in flight, and it starts a push only when a slot is due. The push
+# itself is started *detached* on the host and its outcome is read on a later
+# tick, so no call here waits for a copy — which is what lets a disk take longer
+# than WinRM's ten-minute cap without anything having to be retried.
+ExecStart=/opt/vmbackup/venv/bin/python /usr/local/bin/vmbackup-site-schedule.py
+
+# A push that could not even be started is recorded as failed and retried inside
+# the grace window; marking the unit failed is how an operator finds out without
+# reading the appliance. A push that is merely still running is not a failure.
+SuccessExitStatus=0
+TimeoutStartSec=600
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# Read-only, not hidden: the host credentials are read from /root/.hvcreds.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# The attempt ledger lives here; the repository is only read.
+ReadWritePaths=/var/lib/vmbackup
+
+[Install]
+WantedBy=multi-user.target

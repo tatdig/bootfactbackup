@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vmbackup"
+version = "0.2.2"
+description = "Bootfact Backup: the manager (REST API, scheduler, CLI) and the agents' shared modules"
+requires-python = ">=3.9"
+dependencies = [
+    "pyvmomi>=8.0.0",
+    "PyYAML>=6.0",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "httpx>=0.27",
+    # tests/test_static_analysis.py uses pyflakes to fail the suite on an
+    # undefined name. A refactor once deleted a name from engine.py's imports
+    # and every backup died with NameError while the whole suite stayed green.
+    "pyflakes>=3.0",
+    # The linter and static analysis a release must pass (ruff.toml at the top).
+    "ruff>=0.6",
+]
+
+[project.scripts]
+vmbackup = "vmbackup.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vmbackup*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]

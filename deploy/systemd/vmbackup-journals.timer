@@ -1,0 +1,14 @@
+[Unit]
+Description=Keep the agents' and desks' journals, hourly (each closes its file hourly: vmbackup-logging baseline)
+
+[Timer]
+# Hourly (from 2026-10-16; nightly before): each machine closes its journal file
+# hourly, so the audit trail is here within about two hours - the copy that counts
+# as "off the machine" where a site has no syslog server. Files
+# already kept are skipped, so a pass with nothing new is one listing per machine.
+OnCalendar=*-*-* *:20
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

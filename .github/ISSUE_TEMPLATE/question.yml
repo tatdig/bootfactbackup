@@ -1,0 +1,26 @@
+name: Question
+description: Something the documentation did not answer
+title: "[Question] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public: no passwords, addresses or logs. The guides are in `docs/`
+        (ADMIN-GUIDE.md, OPERATOR-GUIDE.md) and on the manager under *Get support*.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: textarea
+    id: looked
+    attributes:
+      label: Where did you look already?
+      description: So we can fix the documentation too.
+  - type: input
+    id: version
+    attributes:
+      label: Version (if it is about a running installation)
+      placeholder: "0.2.0"

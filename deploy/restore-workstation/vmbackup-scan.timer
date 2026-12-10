@@ -1,0 +1,13 @@
+[Unit]
+Description=Malware scan of the newest backups, inside the sites' backup windows
+
+[Timer]
+# Every quarter hour the scan asks whether it may run (vmbackup-scan nightly): when
+# the manager says this desk's sites are ready - captures and boot checks done, in
+# their backup windows - until production starts; at 09:30 on this desk's clock
+# where the manager sets no window.
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

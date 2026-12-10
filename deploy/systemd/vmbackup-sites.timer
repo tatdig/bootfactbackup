@@ -1,0 +1,22 @@
+[Unit]
+Description=Fetch remote sites' reports every 15 minutes
+Documentation=file:/opt/vmbackup/README.md
+
+[Timer]
+OnBootSec=3min
+# Also from the timer's own start: enabled again without a reboot (an agent
+# reinstalled or updated), it had nothing to count from and never fired again -
+# the Docker agent claimed no job for a day and a half (2026-10-31).
+OnActiveSec=3min
+# The site's own intake runs every 15 minutes, so a report is never newer than
+# that; fetching more often would dial the site for nothing. Persistent means an
+# appliance that was down fetches as soon as it is back, which costs one SSH
+# round trip and no data.
+OnUnitActiveSec=15min
+Persistent=true
+# Not for this deployment's sake — one appliance, one site — but so that a fleet
+# of appliances pointed at the same site does not arrive together.
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

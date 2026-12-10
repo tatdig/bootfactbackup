@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Bootfact Operator Desktop setup
+Exec=/usr/local/bin/vmbackup-desktop-setup
+NoDisplay=true
+OnlyShowIn=XFCE;

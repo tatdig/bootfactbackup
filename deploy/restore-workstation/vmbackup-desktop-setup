@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""The restore workstation's desktop, set up at every login (/etc/xdg/autostart).
+
+* The "Bootfact Backup Tool" icon is marked trusted: Xfce asks "Untrusted application
+  launcher" for any desktop launcher whose checksum is not recorded in the
+  user's session.
+* Thunar gets "Copy to scratch" on its right-click menu (vmbackup-copy-to-scratch),
+  merged into the user's own actions file, leaving theirs alone.
+
+Harmless to repeat: each step does nothing when it is already in place.
+"""
+
+import hashlib
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HOME = Path.home()
+LAUNCHER = HOME / "Desktop" / "vmbackup-browse.desktop"
+ACTIONS = HOME / ".config" / "Thunar" / "uca.xml"
+SYSTEM_ACTIONS = Path("/etc/xdg/Thunar/uca.xml")
+ACTION_ID = "vmbackup-copy-to-scratch"
+
+
+def trust_launcher() -> None:
+    if LAUNCHER.is_file():
+        checksum = hashlib.sha256(LAUNCHER.read_bytes()).hexdigest()
+        subprocess.run(["gio", "set", "-t", "string", str(LAUNCHER),
+                        "metadata::xfce-exe-checksum", checksum], check=False)
+
+
+def thunar_action() -> None:
+    if not ACTIONS.exists():
+        ACTIONS.parent.mkdir(parents=True, exist_ok=True)
+        if SYSTEM_ACTIONS.is_file():
+            shutil.copyfile(SYSTEM_ACTIONS, ACTIONS)
+        else:
+            ACTIONS.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<actions>\n</actions>\n')
+    tree = ET.parse(ACTIONS)
+    root = tree.getroot()
+    if any((a.findtext("unique-id") or "") == ACTION_ID for a in root.findall("action")):
+        return
+    action = ET.SubElement(root, "action")
+    for tag, text in (("icon", "edit-copy"), ("name", "Copy to scratch"), ("submenu", ""),
+                      ("unique-id", ACTION_ID), ("command", "vmbackup-copy-to-scratch %F"),
+                      ("description", "Copy out of the open backup into /srv/scratch/restored"),
+                      ("range", ""), ("patterns", "*")):
+        ET.SubElement(action, tag).text = text
+    for tag in ("directories", "audio-files", "image-files", "other-files", "text-files", "video-files"):
+        ET.SubElement(action, tag)
+    tree.write(ACTIONS, encoding="UTF-8", xml_declaration=True)
+
+
+def wallpaper() -> None:
+    """This desk's own wallpaper (vmbackup-wallpaper): its name, site and what it is for."""
+    import subprocess  # noqa: PLC0415
+
+    try:
+        subprocess.run(["/usr/local/bin/vmbackup-wallpaper"], timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+if __name__ == "__main__":
+    trust_launcher()
+    thunar_action()
+    wallpaper()

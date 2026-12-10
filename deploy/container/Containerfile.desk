@@ -1,0 +1,47 @@
+# The Bootfact Operator Desktop for a Docker site, as a container (docs/DOCKER.md;
+# the project's design notes, step 6d): what a desk VM runs - a desktop over RDP, the browse
+# and scan tools, ClamAV - with Docker's defaults: no added capability, the default
+# AppArmor and seccomp profiles, no device (decided 2026-11-01). So no systemd (it
+# needs its cgroup writable) and no FUSE: desk-supervise.py runs the services and
+# the two timers, small stand-ins answer the tools' systemctl and systemd-run calls,
+# and a Docker backup's archives are unpacked into the desk's own volumes to be
+# opened, not mounted. Built from an unpacked, checked release; the build context
+# is its top folder:
+#
+#   docker build -f deploy/container/Containerfile.desk -t bootfact-desk .
+#
+# deploy/docker/add-desk.sh builds and starts it.
+ARG BASE=docker.io/library/ubuntu:24.04
+FROM ${BASE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+# The OS is the distribution's, as of the build (OS_REFRESH, as the manager's).
+ARG OS_REFRESH=unset
+RUN echo "OS packages as of ${OS_REFRESH}" && apt-get update -q \
+    && apt-get install -y -q --no-install-recommends \
+        dbus dbus-x11 sudo openssh-server ca-certificates \
+        xfce4 xfce4-terminal thunar xrdp xorgxrdp xauth \
+        # Network shares in the file manager (Connect to Server, smb://): how a file
+        # copied out of a backup leaves the desk (decided 2026-11-01), as on a desk VM.
+        gvfs gvfs-backends libglib2.0-bin \
+        python3 python3-pil zstd iproute2 procps \
+        clamav clamav-freshclam clamav-daemon clamdscan osslsigncode \
+    && apt-get clean && rm -rf /var/lib/apt/lists/* \
+    # Each desk makes its own SSH host keys at its first start (desk-supervise.py):
+    # one built into the image would be the same on every desk built from it.
+    && rm -f /etc/ssh/ssh_host_*
+
+# The desk's account (its password is set at each start, from a secret).
+RUN useradd --create-home --shell /bin/bash --comment "Bootfact Operator Desktop" desk \
+    && printf 'startxfce4\n' > /home/desk/.xsession && chown desk:desk /home/desk/.xsession \
+    && adduser xrdp ssl-cert >/dev/null \
+    && mkdir -p /mnt/repo /mnt/browse /run/vmbackup-scan /srv/scratch
+
+# The release; desk-setup.sh runs install-desk.sh --docker from it at every start.
+COPY . /opt/bootfact
+RUN install -m 0755 /opt/bootfact/deploy/container/desk-setup.sh /usr/local/sbin/bootfact-desk-setup \
+    && install -m 0755 /opt/bootfact/deploy/container/desk-supervise.py /usr/local/sbin/bootfact-desk-supervise \
+    && install -m 0755 /opt/bootfact/deploy/container/desk-systemctl /usr/local/sbin/systemctl \
+    && install -m 0755 /opt/bootfact/deploy/container/desk-systemd-run /usr/local/sbin/systemd-run
+
+CMD ["/usr/bin/python3", "/usr/local/sbin/bootfact-desk-supervise"]

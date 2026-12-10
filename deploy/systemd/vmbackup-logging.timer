@@ -1,0 +1,14 @@
+[Unit]
+Description=Set the agents' log forwarding as the manager says, every 15 minutes
+
+[Timer]
+OnBootSec=5min
+# Also from the timer's own start: enabled again without a reboot (an agent
+# reinstalled or updated), it had nothing to count from and never fired again -
+# the Docker agent claimed no job for a day and a half (2026-10-31).
+OnActiveSec=5min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
