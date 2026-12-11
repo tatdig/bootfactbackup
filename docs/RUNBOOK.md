@@ -181,6 +181,73 @@ backup as lost. Keep it where it is - it is evidence - and find out why: a disk 
 share that is failing, or something that wrote into the repository. Send a support
 bundle (below) if the cause is not plain.
 
+## A site is gone for good: cleaning up after it
+
+Its hosts are decommissioned, or its machines now belong to another site. Deleting
+the site on the manager keeps its history and never touches its backups, so the
+rest - the agent, the desk, the share, the settings that name it - is yours to
+take away. In this order, each step clearing what the next would trip over.
+
+**Some of it needs a root shell on the manager** (marked *manager shell* below). A
+Docker manager: you are root on its host. A manager the KVM installer made is a
+sealed VM: you can sign in to it only if you installed with `--admin-key`
+(`ssh bootfact-admin@...`). Without one, stop after step 3: the site stays on
+**Agents** as *frozen*, which already stops everything about it - its reports, jobs
+and alarms - and its backups stay where they are, until a release does the rest
+from the web console.
+
+1. **Decide about its backups first.** Once the share is gone, so are they: only
+   offsite copies are left, until they expire. Restore whatever might still be
+   needed now, or keep the share and stop before step 6.
+2. **Freeze the site** on the **Agents** page ([the administrator
+   guide](ADMIN-GUIDE.md), *Freezing a site*), while its agent is still there:
+   the freeze stops the manager's reports, jobs and alarms for it and sends the
+   agent a pause. Wait until the page shows the agent *paused*. Taken away first,
+   the agent would leave the manager alarming about a silent site, and the pause
+   with no one to deliver it to.
+3. **Take the agent and its desk off their hosts.** A Docker host:
+   `remove-agent.sh --check`, then `remove-agent.sh` ([DOCKER.md](DOCKER.md),
+   *Remove it*); it keeps the backups. A desk of its own: `add-desk.sh --remove`
+   beside a Docker manager, or, for a desk on the site's own host, `add-desk.sh
+   --remove --remote` there and (*manager shell*) `remote-desk.sh remove SITE` on
+   the manager ([DOCKER.md](DOCKER.md), *The Operator Desktop*). If the site is the
+   KVM host of a KVM install, `bootfact-kvm-install.sh --remove` takes the
+   manager, agent and desk away together ([the KVM guide](kvm/INSTALL.md), *Remove
+   it*); step 2 is not needed for it, and only steps 6 and 7 are left.
+4. **Delete the site** on the **Agents** page ([the administrator
+   guide](ADMIN-GUIDE.md), *Deleting a site*). The delete removes its `sites:`,
+   `journals.hosts` and `log_forwarding.sites` entries, its schedules and its
+   production hours, and keeps a copy of the configuration from before.
+
+   **Known problem in 0.2.2:** on a manager the KVM installer made, **Delete**
+   answers *An internal error occurred* and changes nothing - its web service is
+   not allowed to write its own configuration. Until a release fixes it, run the
+   same delete as root on the manager (*manager shell*), with the site's name and
+   your reason:
+
+       sudo /opt/vmbackup-venv/bin/python -c 'from vmbackup import lifecycle; from vmbackup.config import load_config; from vmbackup.db import Database; p = "/etc/vmbackup/config.yaml"; c = load_config(p); print(lifecycle.delete(c, Database(c.api.database, create=False), "SITE", by="admin", reason="REASON", confirm="SITE", config_path=p))'
+       sudo systemctl restart vmbackup-api
+
+   A Docker manager is not affected.
+5. **Remove the settings the delete leaves** (*manager shell*). In
+   `/etc/vmbackup/config.yaml` (keep a copy first; on a Docker manager, edit it
+   through the container as [OFFSITE.md](OFFSITE.md) shows), take out:
+   * the site's name in `offsite: sites:`, if it copied offsite. Its copies in the
+     bucket stay locked and expire by themselves (`expire_days`, 36 unless set);
+     nothing can delete them sooner, by design;
+   * its dataset in `nas_snapshots: ... datasets:`, if the snapshot check watches
+     it - **before** step 6, or the check raises an alarm for a dataset that is
+     gone.
+
+   Then restart the API (`sudo systemctl restart vmbackup-api`, or `restart
+   manager` on Docker) and check `vmbackup doctor`.
+6. **On the NAS**, if the backups are no longer needed: the share's NFS exports
+   (the agent's, and a desk's read-only one), its snapshot task, then the dataset
+   with its snapshots. This is the step that cannot be undone.
+7. **Check.** **Agents** shows the site as *deleted*, with your reason; the
+   dashboard, the digest and monitoring raise nothing about it; and the next
+   morning's checks pass without it.
+
 ---
 
 ## Things that will make it worse
