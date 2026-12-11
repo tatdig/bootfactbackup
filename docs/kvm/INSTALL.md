@@ -462,6 +462,15 @@ own.
 
 What the manager held goes with it: see the next section.
 
+**Starting again from scratch?** `--remove` does not touch your options file:
+`install.conf` stays where you wrote it, and the next `--config install.conf`
+installs with the same options again (addresses, site name, shares, the desk). To
+start completely fresh, delete it (or move it aside) before the next attempt and
+write a new one from `bootfact/deploy/kvm/install.conf.example`. What the install
+left on the NAS stays too: the backups on `--backup-share`, which a new install
+finds again, and the manager's own backups on `--manager-backup-share`, where a new
+install is refused until that share is empty.
+
 ## Protect the manager
 
 The backups are on the NAS and outlive the manager. Everything else is
